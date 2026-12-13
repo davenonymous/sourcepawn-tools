@@ -42,6 +42,7 @@ fn info(
         description: description.to_string(),
         applies_to: BTreeSet::from([FileKindName::Sp, FileKindName::Inc]),
         options,
+        fixes: None,
         origin: PolicyOrigin::Native,
     }
 }
@@ -83,7 +84,7 @@ impl NativePolicy for RequireParsableCode {
             errors
                 .into_iter()
                 .take(limit)
-                .map(|error| Report { span: error.span, message: Some(error.message), hint: None })
+                .map(|error| Report { span: error.span, message: Some(error.message), hint: None, fix: None })
                 .collect(),
         )
     }
@@ -120,6 +121,7 @@ impl RequireTidyCode {
             span: pawn_core::Span::new(span.start, span.start),
             message: Some(format!("pawntidy would change this file from line {line} on")),
             hint: Some(format!("run `pawntidy --write {}`", source.name().display())),
+            fix: None,
         }))
     }
 }

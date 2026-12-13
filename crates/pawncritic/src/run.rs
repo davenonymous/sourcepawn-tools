@@ -12,13 +12,15 @@ use pawn_core::cli::{ConfigCache, ConfigError, Configured, Input};
 
 use crate::config::Config;
 use crate::engine::{self, Catalog, CatalogSource, FileReport, Job, Problem, Profile, Selection};
+use crate::fix::Fixing;
 use crate::policy::PolicyInfo;
 
-/// The files of a run with the profiles they are checked with, and the
-/// problems met while building the profiles.
+/// The files of a run with the profiles they are checked with, whether
+/// they are fixed, and the problems met while building the profiles.
 pub struct Plan {
     jobs: Vec<Job>,
     profiles: Vec<Arc<Profile>>,
+    fixing: Fixing,
     problems: Vec<Problem>,
 }
 
@@ -35,7 +37,12 @@ impl Plan {
     ) -> Result<Plan, ConfigError> {
         let mut catalogs: HashMap<CatalogSource, Arc<Catalog>> = HashMap::new();
         let mut profile_of_config: BTreeMap<Option<PathBuf>, usize> = BTreeMap::new();
-        let mut plan = Plan { jobs: Vec::with_capacity(inputs.len()), profiles: Vec::new(), problems: Vec::new() };
+        let mut plan = Plan {
+            jobs: Vec::with_capacity(inputs.len()),
+            profiles: Vec::new(),
+            fixing: selection.fixing,
+            problems: Vec::new(),
+        };
         for input in inputs {
             let configured = configs.for_file(&input.path)?;
             let profile = match profile_of_config.get(&configured.path) {
@@ -54,13 +61,13 @@ impl Plan {
     /// Plans checking `inputs` with the one profile of `configured`.
     pub fn for_config(inputs: Vec<Input>, configured: &Configured<Config>, selection: &Selection) -> Plan {
         let (profile, problems) = Profile::build(configured, selection);
-        Plan { problems, ..Plan::for_profile(inputs, profile) }
+        Plan { problems, fixing: selection.fixing, ..Plan::for_profile(inputs, profile) }
     }
 
-    /// Plans checking `inputs` with `profile`.
+    /// Plans checking `inputs` with `profile`, without fixing them.
     pub fn for_profile(inputs: Vec<Input>, profile: Profile) -> Plan {
         let jobs = inputs.into_iter().map(|input| Job { input, profile: 0 }).collect();
-        Plan { jobs, profiles: vec![Arc::new(profile)], problems: Vec::new() }
+        Plan { jobs, profiles: vec![Arc::new(profile)], fixing: Fixing::Off, problems: Vec::new() }
     }
 
     /// Builds the profile of `configured`, with the catalog of its source
@@ -94,10 +101,11 @@ impl Plan {
         &self.problems
     }
 
-    /// Checks the files on `threads` threads.
+    /// Checks, and when the plan fixes, fixes the files on `threads`
+    /// threads.
     pub fn run(self, threads: usize) -> RunResult {
         let policies = chosen_policies(&self.profiles);
-        let checked = engine::run(self.jobs, &self.profiles, threads);
+        let checked = engine::run(self.jobs, &self.profiles, self.fixing, threads);
         let closing_errors = checked.closing_errors.into_iter().map(|message| Problem { message }).collect();
         RunResult { reports: checked.reports, problems: self.problems, closing_errors, policies }
     }
@@ -204,6 +212,7 @@ mod tests {
             span: Span::new(0, 0),
             start: position,
             end: position,
+            fix: None,
         };
         let failure =
             PolicyFailure { policy: "A::B".to_string(), kind: FailureKind::Error, message: "broke".to_string() };
@@ -213,6 +222,7 @@ mod tests {
             violations: vec![violation; violations],
             failures: vec![failure; failures],
             load_error: load_error.then(|| "a.sp: cannot read".to_string()),
+            applied_fixes: None,
         }
     }
 

@@ -218,6 +218,7 @@ with `error:` and end with `For more information, try '--help'.`
 | ``error: invalid value '<value>' for '--severity <SEVERITY>': `<value>` is no severity: use 1 to 5 or gentle, stern, harsh, cruel or brutal`` | Use a severity from 1 to 5 or its name. |
 | `error: invalid value '0' for '--jobs <N>': must be at least 1` | `--jobs` needs 1 or more. |
 | `error: the argument '<a>' cannot be used with '<b>'` | Two options that exclude each other; see [Options that cannot be combined](pawncritic.md#options-that-cannot-be-combined). |
+| `error: the following required arguments were not provided:` followed by `--fix` | `--unsafe-fixes` and `--diff` work only together with `--fix`. |
 | `error: unexpected argument '<text>' found` | An unknown option, or a value that starts with `-`. Attach such a value with `=`: `--template='- %m'`. |
 | ``pawncritic: error: --stdin-filename needs `-` as the path`` | `--stdin-filename` names standard input, so give `-` as the path. |
 | ``pawncritic: error: `-` reads standard input and cannot be combined with other paths`` | Check standard input in a run of its own. |
@@ -243,6 +244,8 @@ with `error:` and end with `For more information, try '--help'.`
 | `pawncritic: error: <path>: cannot read: <reason>` | A file pawncritic may not read. The other files are checked. |
 | `pawncritic: error: cannot read standard input: <reason>` | Standard input could not be read, for example because it is not text. |
 | `pawncritic: error: cannot write the output: <reason>` | Standard output could not be written, for example a full disk. A reader that goes away early, as with `\| head`, is not an error. |
+| `pawncritic: error: cannot write the report: <reason>` | With `--fix -` or `--fix --diff`, the report goes to standard error, and standard error could not be written. |
+| `pawncritic: error: <path>: cannot write: <reason>` | `--fix` could not replace the file, for example because it is read-only. The file stays as it was, the other files are written, and the exit status is 2. |
 | `pawncritic: error: <path>:<line>: not valid UTF-8; convert the file to UTF-8 first` | The file is in another encoding, often Windows-1252. Convert it, for example with `iconv -f windows-1252 -t utf-8`. |
 
 **Configuration file**
@@ -254,9 +257,11 @@ with `error:` and end with `For more information, try '--help'.`
 | ``pawncritic: error: <path>: [limits]: `<key>` must be positive, not 0`` | `timeout_ms` and `memory_mb` need 1 or more. |
 | ``pawncritic: error: <path>: [policies."<name>"]: `enabled` must be true or false`` | `enabled = "no"` and similar; write `true` or `false`. |
 | ``pawncritic: error: <path>: [policies."<name>"]: `severity` must be a number from 1 to 5 or a name`` | The value of a policy section's `severity` has the wrong type. |
+| ``pawncritic: error: <path>: [policies."<name>"]: `unsafe_fixes` must be true or false`` | Write `unsafe_fixes = true` or `false`. |
 | ``pawncritic: error: <path>: [policies."<name>"]: `add_themes` must be a list of themes`` | Write a list: `add_themes = ["review"]`. |
 | ``pawncritic: error: <path>: [policies."<name>"]: `add_themes`: the theme `<theme>` must be a lowercase word other than and, or and not`` | A theme name of letters `a` to `z`, digits, `_` and `-`. |
 | `pawncritic: error: <path>: configures the unknown policy <name>` | The section names no policy: a typo, a renamed policy, or a custom policy that did not load. The run goes on and ends with status 2. |
+| ``pawncritic: error: <path>: sets `unsafe_fixes` for the policy <name>, which has no unsafe fixes`` | `unsafe_fixes = true` only makes sense for a policy whose `Fixes:` in `--explain` is `unsafe` or `both`; remove the key. The run goes on and ends with status 2. |
 | ``pawncritic: error: <path>: policy <name> has no option `<option>`; it has <options>; the policy is skipped`` | Use one of the options listed. The policy does not run until the section is fixed. |
 | ``pawncritic: error: <path>: option `<option>` of policy <name> must be <a type>; the policy is skipped`` | The value has the wrong type, such as `max_depth = "two"`. `--explain <name>` shows each option's type. |
 
@@ -269,6 +274,7 @@ with `error:` and end with `For more information, try '--help'.`
 | `pawncritic: error: <path>: policy <name> is already defined by <origin>; the second definition is skipped` | Two policies have the same `name`, or one directory is loaded twice. |
 | `pawncritic: error: <file>: policy <name> failed: <reason>` | A policy failed on a file. See [Failures while checking a file](writing-policies.md#failures-while-checking-a-file). |
 | `pawncritic: error: <file>: policy <name> failed: skipped: <reason>` | The policy failed on an earlier file, and is skipped on this one. |
+| `pawncritic: error: <file>: policy <name> failed: its fixes did not settle within 10 rounds; the file is left unchanged` | With `--fix`, a fix of the policy keeps bringing back its violation, so fixing did not end. The file is not changed; fix it by hand, or leave the policy out of `--fix` with `--exclude`. |
 | `pawncritic: error: <path>: internal error in pawncritic: <message>; please report it with the file` | A bug in pawncritic. Please report it with the file. |
 | `pawncritic: error: internal error in pawncritic while closing the policy states: <message>; please report it` | A bug in pawncritic. Please report it. |
 | `pawncritic: error: closing the policy states was given up after <n.n> s` | A policy's state took more than 10 seconds to close. |

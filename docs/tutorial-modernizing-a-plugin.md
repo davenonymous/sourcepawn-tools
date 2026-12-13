@@ -118,6 +118,7 @@ Violations per policy:
       1  [3] Philosophy::ProhibitBareHandle
 
 49 violations in 1 of 1 file (1 of severity 5, 32 of severity 4, 16 of severity 3).
+19 violations can be fixed with --fix; 3 more with --unsafe-fixes.
 ```
 
 49 violations sound like a lot, but they fall into four groups:
@@ -130,7 +131,8 @@ Violations per policy:
 | Layout | the `CodeLayout::` policies | Nothing: pawntidy does it. |
 
 The severity in brackets is the order to work in: 5 first. `pawncritic --explain <name>` explains
-any of them.
+any of them. The last line counts the violations that `pawncritic --fix` can remove by itself; Step
+4 uses it.
 
 ## Step 2: fix what is dangerous
 
@@ -177,13 +179,16 @@ of severity 4 and 5:
 
 ```
 $ pawncritic --stern --theme bugs scripting/greeter.sp
-scripting/greeter.sp:59:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+scripting/greeter.sp:59:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
    59 |     for (new i = 1; i < MaxClients; i++)
       |                     ^^^^^^^^^^^^^^
       = hint: compare with `<= MaxClients`
 ```
 
-On a full server, the last player never gets the goodbye. The fix is `i <= MaxClients`.
+On a full server, the last player never gets the goodbye. The fix is `i <= MaxClients`. The
+violation is marked `[unsafe fix]`: `pawncritic --fix --unsafe-fixes` would make that change, but
+it changes what the code does, so it is applied only when asked for. Here it is one character; make
+it by hand with the other bug fix in the next step.
 
 The default severity, 3, shows one more bug. `OnClientPostAdminCheck` passes the client index to a
 timer:
@@ -218,6 +223,34 @@ mechanical:
 | `SQL_TConnect` | `Database.Connect` | none; it belongs to the same conversion |
 | `CloseHandle(g_hDatabase)` | `delete g_hDatabase` | `Modern::ProhibitCloseHandle` |
 | no pragmas | `#pragma semicolon 1` and `#pragma newdecls required` | `Modern::RequireSemicolons`, `Modern::RequireNewDecls` |
+
+`--fix` does much of the declarations by itself. Run it on the `Modern::` policies of severity 4 and
+5, on a clean working tree, so `git diff` shows what it changed:
+
+```
+$ pawncritic --fix --stern --theme modern --no-snippets scripting/greeter.sp
+scripting/greeter.sp:1:1: [4] the file lacks `#pragma newdecls required`  Modern::RequireNewDecls [unsafe fix]
+      = hint: add `#pragma newdecls required` after the includes
+
+scripting/greeter.sp:1:1: [4] the file lacks `#pragma semicolon 1`  Modern::RequireSemicolons [unsafe fix]
+      = hint: add `#pragma semicolon 1` at the top
+
+scripting/greeter.sp:15:8: [4] function `OnPluginStart` has no return type; declare it, as in `void OnPluginStart(...)`  Modern::ProhibitOldDeclarations
+scripting/greeter.sp:22:8: [4] function `OnDatabaseConnected` has no return type; declare it, as in `void OnDatabaseConnected(...)`  Modern::ProhibitOldDeclarations
+scripting/greeter.sp:27:8: [4] function `OnClientPostAdminCheck` has no return type; declare it, as in `void OnClientPostAdminCheck(...)`  Modern::ProhibitOldDeclarations
+scripting/greeter.sp:49:8: [4] function `OnVisitsLoaded` has no return type; declare it, as in `void OnVisitsLoaded(...)`  Modern::ProhibitOldDeclarations
+scripting/greeter.sp:55:8: [4] function `OnPluginEnd` has no return type; declare it, as in `void OnPluginEnd(...)`  Modern::ProhibitOldDeclarations
+Fixed 19 violations in 1 file.
+7 violations in 1 of 1 file (7 of severity 4).
+2 violations can be fixed with --unsafe-fixes.
+```
+
+It turned the `new` and `decl` declarations into typed ones, the tags in the function signatures
+into types and `CloseHandle()` into `delete`. It does not give public functions a `void`, since an
+include file may declare the same forward without a type, and it adds the two pragmas only with
+`--unsafe-fixes`, because the plugin stops compiling while old code is left. The rest of the table
+needs a person: the methodmap types, the methodmap calls of `Modern::ProhibitLegacyApiFunctions` and
+the `void`s.
 
 `#pragma newdecls required` makes the compiler refuse old declarations from now on, so the plugin
 cannot slide back. `Database.Format()` escapes its `%s` arguments, so the extra buffer of Step 2

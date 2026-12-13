@@ -1,0 +1,47 @@
+// policy: Modern::ProhibitOldDeclarations
+// expect: 9 10 11 12 13 14 15 16 18 22 25 27 31 32 33 34 35 36 37 40
+// Declarations whose variables all have one type become typed ones;
+// mixed types, comments and a `const` variable that is no array get no
+// fix. A function becomes `void` when it is not public, returns no value
+// and is only called as a statement of its own.
+#pragma semicolon 1
+enum Handle { INVALID_HANDLE = 0 };
+int g_count = 0, g_total;
+float g_speed, g_scale = 2.0;
+static const char g_names[][] = { "one", "two" };
+new const g_limit = 5;
+stock const char g_prefix[] = "[X] ";
+public int g_published;
+new Handle:g_handle = INVALID_HANDLE, g_mixed;
+int g_untagged, g_plain;
+
+void Reset() {
+	g_count = 0;
+	return;
+}
+Count() {
+	return g_count;
+}
+void Used() {
+}
+CalledInExpression() {
+}
+Silent() { // no critic (OldDeclarations)
+}
+public OnPluginStart() {
+	char buffer[64];
+	static char cache[8];
+	new Float:/* speed */ local;
+	char text[] = "abc";
+	bool on = true, off;
+	for (int i = 0, j = 1; i < j; i++) {
+		Reset();
+	}
+	int value = CalledInExpression();
+	Silent();
+	Used();
+	buffer[0] = cache[0] + text[0] + g_names[0][0] + g_prefix[0];
+	g_total = value + g_limit + g_published + g_mixed + g_untagged + g_plain + Count() + _:on + _:off;
+	g_speed = local * g_scale;
+	g_handle = INVALID_HANDLE;
+}

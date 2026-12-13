@@ -6,11 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use pawn_core::cli::{ColorWhen, ConfigCache, ConfigChoice, InputSource, default_threads, parse_jobs, write_stdout};
+use pawn_core::cli::changes::{self, ChangedFile};
+use pawn_core::cli::{
+    ColorWhen, ConfigCache, ConfigChoice, InputSource, default_threads, parse_jobs, write_stderr, write_stdout,
+};
 use pawn_core::discover::DiscoverOptions;
 use pawncritic::config::Config;
 use pawncritic::describe;
-use pawncritic::engine::{Problem, Profile, Selection, policy_pattern};
+use pawncritic::engine::{FileReport, Problem, Profile, Selection, policy_pattern};
+use pawncritic::fix::Fixing;
 use pawncritic::output::{self, Format, HumanOptions, RenderContext};
 use pawncritic::run::{ExitStatus, Plan};
 use pawncritic::severity::Severity;
@@ -18,9 +22,10 @@ use pawncritic::theme::ThemeExpression;
 
 /// A policy-based linter for SourcePawn, in the spirit of perlcritic.
 ///
-/// Checks .sp and .inc files against policies, without compiling them. Exit status:
-/// 0 without violations, 1 with violations, 2 when something could not be checked (an unreadable
-/// file, a broken policy or configuration) or the command line is wrong.
+/// Checks .sp and .inc files against policies, without compiling them; with --fix, also applies
+/// the fixes policies know. Exit status: 0 without violations (left after fixing), 1 with
+/// violations, 2 when something could not be checked or written (an unreadable file, a broken
+/// policy or configuration) or the command line is wrong.
 #[derive(Debug, Parser)]
 #[command(name = "pawncritic", version, max_term_width = 100)]
 struct Arguments {
@@ -74,6 +79,18 @@ struct Arguments {
     /// Use no configuration file.
     #[arg(long, help_heading = "Choosing policies")]
     no_config: bool,
+
+    /// Apply the fixes of the violations and rewrite the files; report the violations left.
+    /// With `-` the fixed text goes to standard output and the report to standard error.
+    #[arg(long, help_heading = "Fixing")]
+    fix: bool,
+    /// With --fix, also apply fixes that change what the code does.
+    #[arg(long, help_heading = "Fixing", requires = "fix")]
+    unsafe_fixes: bool,
+    /// With --fix, change no file; print the fixes as a unified diff, and the report to standard
+    /// error.
+    #[arg(long, help_heading = "Fixing", requires = "fix")]
+    diff: bool,
 
     /// The output format: human, gcc, json, lsp, sarif, checkstyle or github.
     #[arg(short, long, value_name = "FORMAT", default_value = "human", value_parser = parse_format, help_heading = "Output")]
@@ -129,6 +146,42 @@ struct Arguments {
     help_template: bool,
 }
 
+/// What a run does with the files it fixes, which decides where its report
+/// goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Report the violations; fix nothing (without `--fix`).
+    Report,
+    /// Rewrite the fixed files and report the violations left (`--fix`).
+    WriteFixes,
+    /// Print the fixes as a unified diff and change no file (`--fix
+    /// --diff`).
+    PrintDiff,
+    /// Print the fixed text of standard input (`--fix -`).
+    PrintFixedStdin,
+}
+
+impl Mode {
+    fn of(arguments: &Arguments, source: &InputSource) -> Mode {
+        match (arguments.fix, arguments.diff, source) {
+            (false, _, _) => Mode::Report,
+            (true, true, _) => Mode::PrintDiff,
+            (true, false, InputSource::Stdin { .. }) => Mode::PrintFixedStdin,
+            (true, false, _) => Mode::WriteFixes,
+        }
+    }
+
+    fn fixes(self) -> bool {
+        self != Mode::Report
+    }
+
+    /// Whether standard output carries code, so the report goes to
+    /// standard error.
+    fn reports_on_stderr(self) -> bool {
+        matches!(self, Mode::PrintDiff | Mode::PrintFixedStdin)
+    }
+}
+
 fn parse_format(name: &str) -> Result<Format, String> {
     Format::parse(name).ok_or_else(|| format!("unknown format `{name}`; use one of {}", Format::NAMES.join(", ")))
 }
@@ -166,6 +219,11 @@ impl Arguments {
             force: self.force,
             policy_paths: self.policy_path.clone(),
             limits: None,
+            fixing: match (self.fix, self.unsafe_fixes) {
+                (false, _) => Fixing::Off,
+                (true, false) => Fixing::On,
+                (true, true) => Fixing::WithUnsafeFixes,
+            },
         })
     }
 }
@@ -206,6 +264,7 @@ fn run(arguments: Arguments) -> Result<ExitStatus, String> {
     let source = InputSource::from_arguments(&arguments.paths, arguments.stdin_filename.as_deref())
         .map_err(|error| error.to_string())?;
     let options = DiscoverOptions { respect_ignore_files: !arguments.no_ignore };
+    let mode = Mode::of(&arguments, &source);
     let inputs = source.collect(options, std::io::stdin().lock()).map_err(|error| error.to_string())?;
     let plan = Plan::build(inputs, &mut configs, &selection).map_err(|error| error.to_string())?;
     report_problems(plan.problems());
@@ -215,21 +274,61 @@ fn run(arguments: Arguments) -> Result<ExitStatus, String> {
         report_error(&message);
     }
     report_problems(&result.closing_errors);
+    let mut status = result.exit_status();
+    match mode {
+        Mode::Report => {}
+        Mode::WriteFixes => {
+            if !write_fixed_files(&result.reports) {
+                status = ExitStatus::Errors;
+            }
+        }
+        Mode::PrintDiff => changes::print_diffs(fixed_files(&result.reports), arguments.color.is_enabled())?,
+        Mode::PrintFixedStdin => {
+            if let Some(source) = result.reports.first().and_then(|report| report.source.as_ref()) {
+                write_stdout(&source.text_as_read(), false)?;
+            }
+        }
+    }
     let problems: Vec<Problem> = result.problems.iter().chain(&result.closing_errors).cloned().collect();
+    let color =
+        if mode.reports_on_stderr() { arguments.color.is_enabled_on_stderr() } else { arguments.color.is_enabled() };
     let context = RenderContext {
         policies: &result.policies,
         problems: &problems,
         human: HumanOptions {
-            color: arguments.color.is_enabled(),
+            color,
             snippets: !arguments.no_snippets,
             statistics: arguments.statistics,
             quiet: arguments.quiet,
         },
         files_checked: result.reports.len(),
+        fixing: mode.fixes(),
     };
     let text = output::render(&format, &result.reports, &context);
-    write_stdout(&text, context.human.color)?;
-    Ok(result.exit_status())
+    if mode.reports_on_stderr() {
+        write_stderr(&text, color)?
+    } else {
+        write_stdout(&text, color)?
+    }
+    Ok(status)
+}
+
+/// The files fixes were applied to.
+fn fixed_files(reports: &[FileReport]) -> impl Iterator<Item = &ChangedFile> {
+    reports.iter().filter_map(|report| report.applied_fixes.as_ref()).map(|applied| &applied.file)
+}
+
+/// Rewrites every file fixes were applied to; false when one could not be
+/// written, which is reported.
+fn write_fixed_files(reports: &[FileReport]) -> bool {
+    let mut all_written = true;
+    for file in fixed_files(reports) {
+        if let Err(message) = file.write() {
+            report_error(&message);
+            all_written = false;
+        }
+    }
+    all_written
 }
 
 fn report_problems(problems: &[Problem]) {

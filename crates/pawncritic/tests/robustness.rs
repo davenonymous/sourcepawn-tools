@@ -268,6 +268,7 @@ impl NativePolicy for Sleeper {
             description: String::new(),
             applies_to: BTreeSet::from([FileKindName::Sp, FileKindName::Inc]),
             options: Vec::new(),
+            fixes: None,
             origin: PolicyOrigin::Native,
         }
     }
@@ -298,6 +299,7 @@ fn an_abandoned_worker_that_comes_back_loses_no_job() {
                 info: Arc::new(policy.info()),
                 options: BTreeMap::new(),
                 implementation: Implementation::Native(policy),
+                allows_unsafe_fixes: false,
             }
         })
         .collect();

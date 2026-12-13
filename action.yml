@@ -47,6 +47,14 @@ inputs:
   fail-on-violations:
     description: Fail on violations and unformatted files; when false only broken runs fail.
     default: "true"
+  fix:
+    description: >-
+      Show what pawncritic --fix would change, as a diff in the job summary and as the patch artifact pawncritic-fixes.
+      The checkout is not changed.
+    default: "false"
+  unsafe-fixes:
+    description: With fix, also show the fixes that change what the code does (pawncritic --unsafe-fixes).
+    default: "false"
 
 outputs:
   violations:
@@ -58,6 +66,12 @@ outputs:
   sarif-file:
     description: The path of the SARIF file, when sarif is true and pawncritic wrote one.
     value: ${{ steps.lint.outputs.sarif-file }}
+  fixable:
+    description: The number of files pawncritic --fix would change, when fix is true.
+    value: ${{ steps.lint.outputs.fixable }}
+  fix-patch:
+    description: The path of the patch file of the fixes, when fix is true and there are any.
+    value: ${{ steps.lint.outputs.fix-patch }}
   version:
     description: The sourcepawn-tools version that ran.
     value: ${{ steps.lint.outputs.version }}
@@ -81,6 +95,8 @@ runs:
         INPUT_SARIF: ${{ inputs.sarif }}
         INPUT_CHANGED_ONLY: ${{ inputs.changed-only }}
         INPUT_FAIL_ON_VIOLATIONS: ${{ inputs.fail-on-violations }}
+        INPUT_FIX: ${{ inputs.fix }}
+        INPUT_UNSAFE_FIXES: ${{ inputs.unsafe-fixes }}
       run: |
         python=python3
         if [ "$RUNNER_OS" = Windows ]; then python=python; fi
@@ -99,6 +115,21 @@ runs:
       run: >-
         echo "::warning title=SourcePawn Lint::The SARIF upload failed (does the job have security-events: write,
         and code scanning on this repository?); the job summary lists the first 200 violations."
+
+    - id: upload-fixes
+      if: inputs.fix == 'true' && steps.lint.outputs.fix-patch != ''
+      continue-on-error: true
+      uses: actions/upload-artifact@v4
+      with:
+        name: pawncritic-fixes
+        path: ${{ steps.lint.outputs.fix-patch }}
+        if-no-files-found: ignore
+
+    - if: steps.upload-fixes.outcome == 'failure'
+      shell: bash
+      run: >-
+        echo "::warning title=SourcePawn Lint::The upload of the patch artifact pawncritic-fixes failed (artifact
+        names are unique per workflow run: give fix: true to one job of a matrix); the job summary shows the diff."
 
     - if: steps.lint.outputs.failed == 'true'
       shell: bash

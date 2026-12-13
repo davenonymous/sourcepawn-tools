@@ -58,6 +58,9 @@ pub struct PolicyConfig {
     pub severity: Option<Severity>,
     pub enabled: Option<bool>,
     pub add_themes: Vec<String>,
+    /// Whether `--fix` applies the policy's unsafe fixes without
+    /// `--unsafe-fixes`.
+    pub unsafe_fixes: bool,
     /// The policy's own options, checked against its declaration when the
     /// policy is loaded.
     pub options: BTreeMap<String, toml::Value>,
@@ -149,9 +152,18 @@ fn parse_severity(raw: RawSeverity) -> Result<Severity, String> {
     .map_err(|error: crate::severity::InvalidSeverity| format!("severity: {error}"))
 }
 
+/// The keys of a policy section that configure the policy itself; every
+/// other key is an option of the policy, and no option may be named like
+/// one of these.
+pub const POLICY_SECTION_KEYS: &[&str] = &["enabled", "severity", "add_themes", "unsafe_fixes"];
+
 fn parse_policy_table(table: toml::Table) -> Result<PolicyConfig, String> {
     let mut config = PolicyConfig::default();
     for (key, value) in table {
+        if !POLICY_SECTION_KEYS.contains(&key.as_str()) {
+            config.options.insert(key, value);
+            continue;
+        }
         match key.as_str() {
             "severity" => {
                 let raw = match value {
@@ -162,6 +174,9 @@ fn parse_policy_table(table: toml::Table) -> Result<PolicyConfig, String> {
                 config.severity = Some(parse_severity(raw)?);
             }
             "enabled" => config.enabled = Some(value.as_bool().ok_or("`enabled` must be true or false")?),
+            "unsafe_fixes" => {
+                config.unsafe_fixes = value.as_bool().ok_or("`unsafe_fixes` must be true or false")?;
+            }
             "add_themes" => {
                 let themes = value.as_array().ok_or("`add_themes` must be a list of themes")?;
                 for theme in themes {
@@ -170,9 +185,7 @@ fn parse_policy_table(table: toml::Table) -> Result<PolicyConfig, String> {
                     config.add_themes.push(theme);
                 }
             }
-            _ => {
-                config.options.insert(key, value);
-            }
+            other => unreachable!("the policy section key `{other}` is read nowhere"),
         }
     }
     Ok(config)
@@ -198,6 +211,7 @@ mod tests {
             [policies."Modern::ProhibitCloseHandle"]
             enabled = false
             add_themes = ["Extra"]
+            unsafe_fixes = true
         "#;
         let config = Config::parse(text, Path::new("/project/.pawncritic.toml")).unwrap();
         assert_eq!(config.severity, Some(Severity::new(3).unwrap()));
@@ -209,6 +223,18 @@ mod tests {
         let close_handle = &config.policies["Modern::ProhibitCloseHandle"];
         assert_eq!(close_handle.enabled, Some(false));
         assert_eq!(close_handle.add_themes, ["extra"]);
+        assert!(close_handle.unsafe_fixes);
+    }
+
+    #[test]
+    fn the_policy_section_keys_are_the_keys_the_parser_reads() {
+        for key in POLICY_SECTION_KEYS {
+            let wrong_type = toml::Table::from_iter([(key.to_string(), toml::Value::Table(toml::Table::new()))]);
+            let error = parse_policy_table(wrong_type).unwrap_err();
+            assert!(error.starts_with(&format!("`{key}`")), "{key}: {error}");
+        }
+        let option = toml::Table::from_iter([("max_length".to_string(), toml::Value::Integer(100))]);
+        assert_eq!(parse_policy_table(option).unwrap().options["max_length"], toml::Value::Integer(100));
     }
 
     #[test]

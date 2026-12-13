@@ -10,11 +10,11 @@ SourcePawn Lint runs both in CI. New here? Read the [README](../README.md) for a
 |---|---|
 | [Tutorial: modernizing a plugin](tutorial-modernizing-a-plugin.md) | A realistic old plugin cleaned up step by step: an overview, fixing by severity, modern syntax, pawntidy, keeping it clean |
 | [Vetting a third-party plugin](vetting-plugins.md) | Checking a downloaded plugin for backdoors and security risks, and what the policies cannot see |
-| [pawncritic](pawncritic.md) | Running pawncritic: files, severities, themes, choosing policies, the configuration file `.pawncritic.toml`, `no critic` annotations, every option, exit status |
+| [pawncritic](pawncritic.md) | Running pawncritic: files, severities, themes, choosing policies, the configuration file `.pawncritic.toml`, `no critic` annotations, fixing with `--fix`, every option, exit status |
 | [pawntidy](pawntidy.md) | Running pawntidy: modes, adopting it in a repository, the style rule by rule, the configuration file `.pawntidy.toml`, verification, kept regions, every option, exit status |
 | [Editors and CI](editors-and-ci.md) | efm-langserver, Neovim, Vim, VS Code, a Git pre-commit hook, GitHub Actions, code scanning, reviewdog, other CI |
-| [The GitHub Action](github-action.md) | SourcePawn Lint: example workflows, inputs, outputs, versions, GitHub annotations and SARIF, the job summary, changed files only, when the step fails |
-| [Writing policies](writing-policies.md) | Custom policies in Lua, step by step; the policy table, options, entry points, the syntax tree, the API and its libraries, the sandbox |
+| [The GitHub Action](github-action.md) | SourcePawn Lint: example workflows, inputs, outputs, versions, GitHub annotations and SARIF, the job summary, fixes as a diff and a patch, changed files only, when the step fails |
+| [Writing policies](writing-policies.md) | Custom policies in Lua, step by step; the policy table, options, entry points, fixes, the syntax tree, the API and its libraries, the sandbox |
 
 ## Reference
 

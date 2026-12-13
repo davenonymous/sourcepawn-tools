@@ -58,6 +58,16 @@ jobs:
           tidy: true
           fail-on-violations: false
 
+      - name: The fixes of a plugin are shown as a diff and a patch
+        id: fixes
+        if: runner.os == 'Linux'
+        uses: ./
+        with:
+          version: source
+          paths: tests/action/dirty
+          fail-on-violations: false
+          fix: true
+
       - name: A plugin with violations fails the step
         id: failing
         continue-on-error: true
@@ -73,8 +83,15 @@ jobs:
           DIRTY_VIOLATIONS: ${{ steps.dirty.outputs.violations }}
           DIRTY_UNFORMATTED: ${{ steps.dirty.outputs.unformatted }}
           FAILING_OUTCOME: ${{ steps.failing.outcome }}
+          FIXABLE: ${{ steps.fixes.outputs.fixable }}
+          FIX_PATCH: ${{ steps.fixes.outputs.fix-patch }}
         run: |
           set -x
+          if [ "$RUNNER_OS" = Linux ]; then
+            test "$FIXABLE" = 1
+            grep -q '^+.*delete g_hTimer;' "$FIX_PATCH"
+            git diff --exit-code tests/action/dirty
+          fi
           test "$CLEAN_VIOLATIONS" = 0
           test "$CLEAN_UNFORMATTED" = 0
           test "$DIRTY_VIOLATIONS" -gt 0

@@ -415,8 +415,10 @@ name = "pawn-core"
 version = "0.2.1"
 dependencies = [
  "anstream",
+ "anstyle",
  "clap",
  "ignore",
+ "similar",
  "tempfile",
  "thiserror",
  "tree-sitter",
@@ -447,12 +449,10 @@ dependencies = [
 name = "pawntidy"
 version = "0.2.1"
 dependencies = [
- "anstyle",
  "clap",
  "pawn-core",
  "serde",
  "serde_json",
- "similar",
  "tempfile",
  "thiserror",
  "toml",

@@ -3,7 +3,8 @@
 # The logic of the SourcePawn Lint action (action.yml): gets pawncritic and
 # pawntidy (a checked release from the tool cache, or a build of the action's
 # own sources), chooses the files, runs both tools, writes the annotations or
-# the SARIF file, the job summary and the step outputs. It never fails the step
+# the SARIF file, the diff and patch of the fixes, the job summary and the step
+# outputs. It never fails the step
 # itself: the output `failed` tells action.yml to, after the SARIF upload.
 #
 # Needs Python 3.9 or newer and nothing else; downloads go through `gh`.
@@ -26,6 +27,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 SOURCEPAWN_SUFFIXES = (".sp", ".inc")
 SUMMARY_VIOLATION_LIMIT = 200
+SUMMARY_DIFF_LIMIT = 200_000
 NULL_SHA = "0" * 40
 PLATFORMS = {
     ("Linux", "X64"): ("linux-x86_64", "tar.gz", ""),
@@ -50,6 +52,8 @@ class Inputs:
     sarif: bool
     changed_only: bool
     fail_on_violations: bool
+    fix: bool
+    unsafe_fixes: bool
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,14 @@ class CriticResult:
     reported: bool
     violations: list[dict]
     errors: list[dict]
+
+
+@dataclass(frozen=True)
+class FixResult:
+    reported: bool
+    patch: bytes
+    fixed_violations: int
+    fixed_files: int
 
 
 @dataclass(frozen=True)
@@ -97,6 +109,11 @@ def parse_inputs(env: dict[str, str]) -> Inputs:
         if value:
             critic_options += [option, value]
 
+    fix = parse_bool("fix", env.get("INPUT_FIX", "false"))
+    unsafe_fixes = parse_bool("unsafe-fixes", env.get("INPUT_UNSAFE_FIXES", "false"))
+    if unsafe_fixes and not fix:
+        raise ActionError("input unsafe-fixes needs fix: true")
+
     return Inputs(
         paths=paths,
         version=env.get("INPUT_VERSION", "").strip(),
@@ -107,6 +124,8 @@ def parse_inputs(env: dict[str, str]) -> Inputs:
         sarif=parse_bool("sarif", env.get("INPUT_SARIF", "false")),
         changed_only=parse_bool("changed-only", env.get("INPUT_CHANGED_ONLY", "false")),
         fail_on_violations=parse_bool("fail-on-violations", env.get("INPUT_FAIL_ON_VIOLATIONS", "true")),
+        fix=fix,
+        unsafe_fixes=unsafe_fixes,
     )
 
 
@@ -364,6 +383,54 @@ def write_sarif(tools: Tools, inputs: Inputs, targets: list[str], sarif_file: Pa
     return False
 
 
+def run_fixes(tools: Tools, inputs: Inputs, targets: list[str]) -> FixResult:
+    """Runs pawncritic --fix --diff, which changes no file: the diff on standard output, the report on standard error."""
+    unsafe = ["--unsafe-fixes"] if inputs.unsafe_fixes else []
+    command = [
+        str(tools.critic), *inputs.critic_options, *inputs.critic_args,
+        "--fix", "--diff", *unsafe, "--color", "never", "--format", "json", "--", *targets,
+    ]
+    run = run_program(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if run.returncode not in (0, 1, 2):
+        raise ActionError(f"pawncritic --fix --diff ended with status {run.returncode}")
+    # Error messages may come first on standard error; the JSON report starts
+    # with a line of its own that holds only `{`.
+    report_text = run.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    start = re.search(r"^\{$", report_text, re.MULTILINE)
+    if start is None:
+        print(report_text, end="", flush=True)
+        return FixResult(False, b"", 0, 0)
+    fixed = parsed_json("pawncritic", report_text[start.start():]).get("fixed", {})
+    return FixResult(True, run.stdout, fixed.get("total", 0), len(fixed.get("files", [])))
+
+
+def code_fence(text: str) -> str:
+    """A fence of backticks longer than any run of backticks in text."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def fix_summary(fixes: FixResult, patch_file: Path | None) -> list[str]:
+    lines = ["### Fixes", ""]
+    if not fixes.reported:
+        return lines + ["pawncritic --fix could not complete the run; its errors are in the log of this step.", ""]
+    if not fixes.patch:
+        return lines + ["pawncritic --fix would change nothing.", ""]
+    artifact = " The patch is the artifact `pawncritic-fixes` of this run." if patch_file else ""
+    lines += [
+        f"`pawncritic --fix` would fix {counted(fixes.fixed_violations, 'violation', 'violations')} "
+        f"in {counted(fixes.fixed_files, 'file', 'files')}.{artifact}",
+        "",
+    ]
+    diff = fixes.patch.decode("utf-8", errors="replace")
+    shown = diff if len(diff) <= SUMMARY_DIFF_LIMIT else diff[:SUMMARY_DIFF_LIMIT]
+    fence = code_fence(shown)
+    lines += ["<details><summary>The diff</summary>", "", f"{fence}diff", shown.rstrip("\n"), fence, "", "</details>", ""]
+    if len(diff) > SUMMARY_DIFF_LIMIT:
+        lines += ["The diff is cut here; the patch file has all of it.", ""]
+    return lines
+
+
 def run_tidy(tools: Tools, inputs: Inputs, targets: list[str]) -> TidyResult:
     command = [str(tools.tidy), "--check", *inputs.tidy_args, "--format", "json", "--", *targets]
     run = run_program(command, stdout=subprocess.PIPE, text=True, encoding="utf-8")
@@ -485,7 +552,10 @@ def lint(inputs: Inputs, env: dict[str, str]) -> None:
         tools = download_release(inputs.version or workspace_version(action_path), env)
 
     summary = ["## SourcePawn Lint", "", f"sourcepawn-tools {tools.version}", ""]
-    outputs = {"version": tools.version, "violations": "0", "unformatted": "0", "sarif-file": "", "failed": "false"}
+    outputs = {
+        "version": tools.version, "violations": "0", "unformatted": "0", "sarif-file": "", "fixable": "0",
+        "fix-patch": "", "failed": "false",
+    }
 
     targets = inputs.paths
     if inputs.changed_only:
@@ -507,6 +577,16 @@ def lint(inputs: Inputs, env: dict[str, str]) -> None:
         write_annotations(critic)
     summary += critic_summary(critic, inputs.sarif)
     outputs["violations"] = str(len(critic.violations))
+
+    if inputs.fix:
+        fixes = run_fixes(tools, inputs, targets)
+        patch_file = None
+        if fixes.patch:
+            patch_file = Path(env["RUNNER_TEMP"]) / "pawncritic-fixes.patch"
+            patch_file.write_bytes(fixes.patch)
+            outputs["fix-patch"] = str(patch_file)
+        summary += fix_summary(fixes, patch_file)
+        outputs["fixable"] = str(fixes.fixed_files)
 
     tidy = run_tidy(tools, inputs, targets) if inputs.tidy else None
     if tidy:

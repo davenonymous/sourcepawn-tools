@@ -15,6 +15,7 @@ use pawn_core::terminal::printable;
 use serde_json::{Value, json};
 
 use crate::engine::{FileReport, Problem, Violation};
+use crate::fix::{FixStatus, ViolationFix};
 use crate::policy::PolicyInfo;
 use crate::severity::{DiagnosticLevel, Severity};
 
@@ -68,6 +69,9 @@ pub struct RenderContext<'a> {
     pub problems: &'a [Problem],
     pub human: HumanOptions,
     pub files_checked: usize,
+    /// Whether the run applied fixes (`--fix`): the reports hold the
+    /// violations left, and the summary tells what was fixed.
+    pub fixing: bool,
 }
 
 /// The output of `reports` in `format`.
@@ -75,7 +79,7 @@ pub fn render(format: &Format, reports: &[FileReport], context: &RenderContext<'
     match format {
         Format::Human => human(reports, context),
         Format::Gcc => gcc(reports),
-        Format::Json => json_output(reports),
+        Format::Json => json_output(reports, context.fixing),
         Format::Lsp => lsp(reports),
         Format::Sarif => sarif(reports, context),
         Format::Checkstyle => checkstyle(reports),
@@ -130,9 +134,16 @@ fn human(reports: &[FileReport], context: &RenderContext<'_>) -> String {
         let path = display_path(&report.path);
         let location = format!("{}:{}:{}:", printable(&path), violation.start.line, violation.start.column);
         let severity = format!("[{}]", violation.severity);
+        let fix_mark = match &violation.fix {
+            None => String::new(),
+            Some(fix) => {
+                let mark = fix_mark(fix.status);
+                format!(" {}", palette.paint(Style::new().fg_color(Some(AnsiColor::Green.into())), mark))
+            }
+        };
         let _ = writeln!(
             output,
-            "{} {} {}  {}",
+            "{} {} {}  {}{fix_mark}",
             palette.paint(Style::new().bold(), &location),
             palette.paint(Palette::severity_style(violation.severity), &severity),
             printable(&violation.message),
@@ -157,10 +168,68 @@ fn human(reports: &[FileReport], context: &RenderContext<'_>) -> String {
         write_statistics(&mut output, reports);
     }
     if !context.human.quiet {
+        if context.fixing {
+            output.push_str(&fixed_summary(reports));
+            output.push('\n');
+        }
         output.push_str(&summary(reports, context.files_checked));
         output.push('\n');
+        if let Some(fixable) = fixable_summary(reports, context.fixing) {
+            output.push_str(&fixable);
+            output.push('\n');
+        }
     }
     output
+}
+
+/// The mark of the human format for a fix of `status`.
+fn fix_mark(status: FixStatus) -> &'static str {
+    match status {
+        FixStatus::Available => "[fix]",
+        FixStatus::NotAllowed => "[unsafe fix]",
+        FixStatus::Failed(_) => "[fix failed]",
+    }
+}
+
+/// The first summary line of a run with `--fix`.
+fn fixed_summary(reports: &[FileReport]) -> String {
+    let applied: Vec<usize> =
+        reports.iter().filter_map(|report| report.applied_fixes.as_ref()).map(|fixes| fixes.count).collect();
+    let total: usize = applied.iter().sum();
+    format!("Fixed {} in {}.", plural(total, "violation", "violations"), plural(applied.len(), "file", "files"))
+}
+
+/// The line after the summary that tells what fixing would do or could
+/// not do; `None` when there is nothing to tell.
+fn fixable_summary(reports: &[FileReport], fixing: bool) -> Option<String> {
+    let (mut fixable, mut unsafe_fixes, mut failed) = (0, 0, 0);
+    for fix in violations(reports).filter_map(|(_, violation)| violation.fix.as_ref()) {
+        match fix.status {
+            FixStatus::Available => fixable += 1,
+            FixStatus::NotAllowed => unsafe_fixes += 1,
+            FixStatus::Failed(_) => failed += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    if fixable > 0 {
+        parts.push(format!("{} can be fixed with --fix", plural(fixable, "violation", "violations")));
+    }
+    if unsafe_fixes > 0 {
+        let option = if fixing || fixable > 0 { "--unsafe-fixes" } else { "--fix --unsafe-fixes" };
+        let violations = if fixable > 0 {
+            format!("{unsafe_fixes} more")
+        } else {
+            format!("{} can be fixed", plural(unsafe_fixes, "violation", "violations"))
+        };
+        parts.push(format!("{violations} with {option}"));
+    }
+    if failed > 0 {
+        parts.push(format!("{} could not be applied", plural(failed, "fix", "fixes")));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("{}.", parts.join("; ")))
 }
 
 /// The text of a piece of a source line as the snippet shows it: tabs
@@ -278,7 +347,37 @@ fn violation_json(report: &FileReport, violation: &Violation) -> Value {
         "end_column": violation.end.column,
         "start_byte": violation.span.start,
         "end_byte": violation.span.end,
+        "fix": violation.fix.as_ref().map(|fix| fix_json(report, fix)),
     })
+}
+
+/// A fix for the json format: whether it is unsafe, what becomes of it in
+/// this run, and its edits with positions in the file the report shows.
+fn fix_json(report: &FileReport, fix: &ViolationFix) -> Value {
+    let edits: Vec<Value> = fix
+        .fix
+        .edits()
+        .iter()
+        .map(|edit| {
+            let position =
+                |byte: usize| report.source.as_ref().map(|source| source.lines().position(source.text(), byte));
+            let (start, end) = (position(edit.span.start), position(edit.span.end));
+            json!({
+                "line": start.map(|position| position.line),
+                "column": start.map(|position| position.column),
+                "end_line": end.map(|position| position.line),
+                "end_column": end.map(|position| position.column),
+                "start_byte": edit.span.start,
+                "end_byte": edit.span.end,
+                "text": edit.text,
+            })
+        })
+        .collect();
+    let reason = match fix.status {
+        FixStatus::Failed(failure) => Some(failure.name()),
+        FixStatus::Available | FixStatus::NotAllowed => None,
+    };
+    json!({ "unsafe": fix.fix.is_unsafe(), "status": fix.status.name(), "reason": reason, "edits": edits })
 }
 
 /// Load errors and policy failures, for the machine formats.
@@ -297,10 +396,22 @@ fn errors_json(reports: &[FileReport]) -> Vec<Value> {
     errors
 }
 
-fn json_output(reports: &[FileReport]) -> String {
+fn json_output(reports: &[FileReport], fixing: bool) -> String {
     let violations: Vec<Value> =
         violations(reports).map(|(report, violation)| violation_json(report, violation)).collect();
-    let document = json!({ "version": 1, "violations": violations, "errors": errors_json(reports) });
+    let mut document = json!({ "version": 1, "violations": violations, "errors": errors_json(reports) });
+    if fixing {
+        let files: Vec<Value> = reports
+            .iter()
+            .filter_map(|report| {
+                let fixes = report.applied_fixes.as_ref()?;
+                Some(json!({ "file": display_path(&report.path), "count": fixes.count }))
+            })
+            .collect();
+        let total: usize =
+            reports.iter().filter_map(|report| report.applied_fixes.as_ref()).map(|fixes| fixes.count).sum();
+        document["fixed"] = json!({ "total": total, "files": files });
+    }
     let mut text = serde_json::to_string_pretty(&document).expect("JSON values always serialize");
     text.push('\n');
     text

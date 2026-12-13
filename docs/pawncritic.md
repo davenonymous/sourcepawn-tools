@@ -6,9 +6,9 @@ outdated, unsafe or hard to read. Each problem it reports is a violation of a po
 perlcritic: policies have severities and themes, you choose which ones run, and a comment in the
 code silences a policy where a violation is deliberate.
 
-This page covers running pawncritic, choosing policies, the configuration file and annotations.
-Every built-in policy, with an example, is in [Built-in policies](policies.md). The output formats
-are in [Output formats](output-formats.md), and policies of your own in [Writing
+This page covers running pawncritic, choosing policies, the configuration file, annotations and
+fixing. Every built-in policy, with an example, is in [Built-in policies](policies.md). The output
+formats are in [Output formats](output-formats.md), and policies of your own in [Writing
 policies](writing-policies.md).
 
 - [Synopsis](#synopsis)
@@ -19,6 +19,7 @@ policies](writing-policies.md).
 - [Choosing policies](#choosing-policies)
 - [The configuration file](#the-configuration-file)
 - [Annotations](#annotations)
+- [Fixing](#fixing)
 - [Command line options](#command-line-options)
 - [Information options](#information-options)
 - [Exit status](#exit-status)
@@ -29,6 +30,8 @@ policies](writing-policies.md).
 ```
 pawncritic [OPTIONS] [PATHS]...                  check files and directories
 pawncritic [OPTIONS] --stdin-filename <name> -   check standard input under a name
+pawncritic [OPTIONS] --fix [PATHS]...            apply the fixes and rewrite the files
+pawncritic [OPTIONS] --fix --diff [PATHS]...     print the fixes as a diff, change no file
 pawncritic [OPTIONS] --list                      list the policies, marking those that run
 pawncritic --explain <policy>                    explain a policy and its options
 pawncritic --print-config-template               print a .pawncritic.toml with every key
@@ -61,6 +64,8 @@ pawncritic --brutal scripting/               # every built-in policy, down to se
 pawncritic --format gcc scripting/           # one line per violation, for editors
 pawncritic --stdin-filename scripting/myplugin.sp - < scripting/myplugin.sp
 pawncritic -j 1 scripting/                   # one file at a time, for a CI runner with little memory
+pawncritic --fix --diff scripting/           # what --fix would change, as a diff
+pawncritic --fix scripting/                  # apply the fixes and rewrite the files
 ```
 
 ### Paths and file discovery
@@ -135,13 +140,17 @@ The ignore rules do not apply to standard input.
 
 ```
 $ pawncritic --stdin-filename scripting/example.sp --single-policy CloseHandle - < scripting/example.sp
-scripting/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle
+scripting/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle [fix]
    26 |         CloseHandle(g_hTimer);
       |         ^^^^^^^^^^^^^^^^^^^^^
       = hint: delete g_hTimer;
 
 1 violation in 1 of 1 file (1 of severity 4).
+1 violation can be fixed with --fix.
 ```
+
+With [`--fix`](#fixing), the fixed text goes to standard output and the report to standard error;
+see [Standard input and diffs](#standard-input-and-diffs).
 
 ### Encoding
 
@@ -214,7 +223,7 @@ scripting/example.sp:15:1: [3] the opening brace is not on the line of its state
       | ^
       = hint: move `{` up to line 14
 
-scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
    16 |     for (int i = 1; i < MaxClients; i++) {
       |                     ^^^^^^^^^^^^^^
       = hint: compare with `<= MaxClients`
@@ -229,16 +238,19 @@ scripting/example.sp:24:1: [3] the opening brace is not on the line of its state
       | ^
       = hint: move `{` up to line 23
 
-scripting/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle
+scripting/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle [fix]
    26 |         CloseHandle(g_hTimer);
       |         ^^^^^^^^^^^^^^^^^^^^^
       = hint: delete g_hTimer;
 
 7 violations in 1 of 1 file (3 of severity 4, 4 of severity 3).
+1 violation can be fixed with --fix; 1 more with --unsafe-fixes.
 ```
 
 Each violation starts with `<path>:<line>:<column>:`, its severity in brackets, the message and the
-policy's name. The hint below the snippet suggests a fix. The last line sums up the run.
+policy's name. The hint below the snippet suggests what to write instead. The summary line sums up
+the run. `[fix]` marks a violation that [`--fix`](#fixing) can remove by itself, `[unsafe fix]` one
+whose fix changes what the code does and needs `--unsafe-fixes`, and the last line counts them.
 
 ### Raising the severity
 
@@ -251,17 +263,18 @@ scripting/example.sp:11:1: [4] mixed indentation; 1 line is not indented with ta
       | ^^^^
       = hint: line 11 differs; run `pawntidy --write scripting/example.sp` with indent_style = "tabs" in .pawntidy.toml
 
-scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
    16 |     for (int i = 1; i < MaxClients; i++) {
       |                     ^^^^^^^^^^^^^^
       = hint: compare with `<= MaxClients`
 
-scripting/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle
+scripting/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle [fix]
    26 |         CloseHandle(g_hTimer);
       |         ^^^^^^^^^^^^^^^^^^^^^
       = hint: delete g_hTimer;
 
 3 violations in 1 of 1 file (3 of severity 4).
+1 violation can be fixed with --fix; 1 more with --unsafe-fixes.
 ```
 
 ### Lowering the severity and counting per policy
@@ -287,6 +300,7 @@ Violations per policy:
       1  [1] CodeLayout::RequireTidyCode
 
 8 violations in 1 of 1 file (3 of severity 4, 4 of severity 3, 1 of severity 1).
+1 violation can be fixed with --fix; 1 more with --unsafe-fixes.
 ```
 
 ### Choosing a theme
@@ -296,12 +310,13 @@ above:
 
 ```
 $ pawncritic --theme bugs scripting/example.sp
-scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
    16 |     for (int i = 1; i < MaxClients; i++) {
       |                     ^^^^^^^^^^^^^^
       = hint: compare with `<= MaxClients`
 
 1 violation in 1 of 1 file (1 of severity 4).
+1 violation can be fixed with --fix --unsafe-fixes.
 ```
 
 ### Excluding policies
@@ -311,17 +326,18 @@ layout anyway:
 
 ```
 $ pawncritic --exclude CodeLayout:: scripting/example.sp
-scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
    16 |     for (int i = 1; i < MaxClients; i++) {
       |                     ^^^^^^^^^^^^^^
       = hint: compare with `<= MaxClients`
 
-scripting/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle
+scripting/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle [fix]
    26 |         CloseHandle(g_hTimer);
       |         ^^^^^^^^^^^^^^^^^^^^^
       = hint: delete g_hTimer;
 
 2 violations in 1 of 1 file (2 of severity 4).
+1 violation can be fixed with --fix; 1 more with --unsafe-fixes.
 ```
 
 ### Running a single policy
@@ -331,12 +347,13 @@ severity:
 
 ```
 $ pawncritic --single-policy MaxClients scripting/example.sp
-scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
    16 |     for (int i = 1; i < MaxClients; i++) {
       |                     ^^^^^^^^^^^^^^
       = hint: compare with `<= MaxClients`
 
 1 violation in 1 of 1 file (1 of severity 4).
+1 violation can be fixed with --fix --unsafe-fixes.
 ```
 
 [Output formats](output-formats.md#--format-human) shows shorter output with `--no-snippets` and
@@ -349,12 +366,13 @@ bug of severity 4:
 
 ```
 $ pawncritic --gentle --include MaxClients scripting/example.sp
-scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
    16 |     for (int i = 1; i < MaxClients; i++) {
       |                     ^^^^^^^^^^^^^^
       = hint: compare with `<= MaxClients`
 
 1 violation in 1 of 1 file (1 of severity 4).
+1 violation can be fixed with --fix --unsafe-fixes.
 ```
 
 ### A configuration file, a custom policy and an annotation
@@ -721,13 +739,14 @@ memory_mb = 512
 ### Policy sections
 
 A table `[policies."<name>"]` configures one policy. `<name>` is the full name with its exact case,
-such as `Philosophy::ProhibitDeepNesting`. Every policy section may set these three keys:
+such as `Philosophy::ProhibitDeepNesting`. Every policy section may set these four keys:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `enabled` | boolean | `true` | `false` never runs the policy, except under `--single-policy`. |
 | `severity` | integer `1` to `5`, or a name | the policy's severity | The policy's severity in this profile. It decides whether the policy runs, and it is the severity of its violations. |
 | `add_themes` | list of strings | `[]` | Themes added to the policy's own, for theme expressions, `--list` and `--explain`. They are lowercased, and each must then be a theme name: letters `a` to `z`, digits, `_` and `-`, other than `and`, `or` and `not`. |
+| `unsafe_fixes` | boolean | `false` | `true` lets `--fix` apply the policy's [unsafe fixes](#safe-and-unsafe-fixes) without `--unsafe-fixes`, and marks them `[fix]` instead of `[unsafe fix]`. `true` in the section of a policy without unsafe fixes is a [mistake](#mistakes-in-a-configuration-file). |
 
 Every other key is an option of the policy. [Built-in policies](policies.md) and
 [`--explain`](#--explain) list the options of each policy with their types and defaults. A list
@@ -753,13 +772,14 @@ add_themes = ["review"]
 add_themes = ["review"]
 
 $ pawncritic --theme review --no-snippets review/
-review/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+review/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
       = hint: compare with `<= MaxClients`
 
-review/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle
+review/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle [fix]
       = hint: delete g_hTimer;
 
 2 violations in 1 of 1 file (2 of severity 4).
+1 violation can be fixed with --fix; 1 more with --unsafe-fixes.
 ```
 
 `only = true` turns the configuration file into an allow-list: only the policies with a section run,
@@ -774,13 +794,14 @@ only = true
 [policies."Modern::ProhibitCloseHandle"]
 
 $ pawncritic --no-snippets only/
-only/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+only/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
       = hint: compare with `<= MaxClients`
 
-only/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle
+only/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle [fix]
       = hint: delete g_hTimer;
 
 2 violations in 1 of 1 file (2 of severity 4).
+1 violation can be fixed with --fix; 1 more with --unsafe-fixes.
 ```
 
 Raising a policy's severity makes it run even in gentler runs; lowering it makes it wait for a more
@@ -799,8 +820,8 @@ the path of the configuration file: absolute for a file found by the search, as 
 
 - a file that is not valid TOML;
 - a top-level key, or a key in `[limits]`, that does not exist, such as `severty = 3`;
-- a value of the wrong type for a top-level key, a `[limits]` key, `enabled`, `severity` or
-  `add_themes`;
+- a value of the wrong type for a top-level key, a `[limits]` key, `enabled`, `severity`,
+  `add_themes` or `unsafe_fixes`;
 - an entry in `add_themes` that is not a valid theme name after lowercasing, such as `"a b"` or
   `"not"`;
 - a severity that is not `1` to `5` or a severity name;
@@ -820,6 +841,8 @@ These mistakes are reported, pawncritic leaves out the affected part, and still 
 The run ends with exit status 2:
 
 - a policy section for a policy that does not exist;
+- `unsafe_fixes = true` in the section of a policy that has no unsafe fixes (its `Fixes:` in
+  [`--explain`](#--explain) is not `unsafe` or `both`): the key is ignored;
 - an invalid pattern in `include` or `exclude`: the pattern is left out;
 - an option the policy does not declare, or a value of the wrong type for an option: the policy is
   skipped. Options are checked only for the policies the run chooses;
@@ -835,7 +858,7 @@ enabled = false
 
 $ pawncritic --quiet --single-policy MaxClients c3/
 pawncritic: error: /home/user/project/c3/.pawncritic.toml: configures the unknown policy Foo::Bar
-c3/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+c3/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
    16 |     for (int i = 1; i < MaxClients; i++) {
       |                     ^^^^^^^^^^^^^^
       = hint: compare with `<= MaxClients`
@@ -913,6 +936,182 @@ A violation is silenced when its first line lies in a range that an annotation c
 annotation's list covers its policy. [`--force`](#options-for-choosing-policies) and `force = true`
 ignore all annotations, which is a way to review what a code base silences.
 
+## Fixing
+
+Many violations have exactly one remedy: `CloseHandle(g_hTimer);` becomes `delete g_hTimer;`.
+Editing each such place by hand is slow and easy to get wrong in a large code base. So a policy can
+attach a fix to a violation, the edits that remove it, and `--fix` applies them. The `Fix` column of
+the [policy table](#built-in-policies) shows which built-in policies have fixes.
+
+A run without `--fix` marks each violation with a fix, and the line after the summary counts them:
+
+```
+$ pawncritic --single-policy CloseHandle scripting/example.sp
+scripting/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle [fix]
+   26 |         CloseHandle(g_hTimer);
+      |         ^^^^^^^^^^^^^^^^^^^^^
+      = hint: delete g_hTimer;
+
+1 violation in 1 of 1 file (1 of severity 4).
+1 violation can be fixed with --fix.
+```
+
+`--fix --diff` shows what `--fix` would change, without changing a file. The diff goes to standard
+output, the report of the violations left to standard error:
+
+```
+$ pawncritic --fix --diff --single-policy CloseHandle scripting/example.sp
+--- a/scripting/example.sp
++++ b/scripting/example.sp
+@@ -23,6 +23,6 @@
+ public void OnPluginEnd()
+ {
+ 	if (g_hTimer != null) {
+-		CloseHandle(g_hTimer);
++		delete g_hTimer;
+ 	}
+ }
+Fixed 1 violation in 1 file.
+No violations in 1 file.
+```
+
+`--fix` applies the fixes and rewrites the file. The exit status is 0, since no violation is left:
+
+```
+$ pawncritic --fix --single-policy CloseHandle scripting/example.sp
+Fixed 1 violation in 1 file.
+No violations in 1 file.
+```
+
+### What `--fix` does
+
+`--fix` checks the files as a run without it would, applies the fixes of the violations it finds,
+checks the fixed text again, and rewrites every file a fix changed. Then it reports the violations
+that are left, in the chosen [output format](output-formats.md). The positions and snippets of the
+report are those of the fixed text.
+
+- **Only the chosen policies fix.** A policy that the run does not choose fixes nothing. Combine
+  `--fix` with `--single-policy`, `--theme` or a severity to fix one kind of violation at a time
+  and review each change on its own.
+- **The layout stays.** A fix changes only the code it is about. It does not indent, wrap or align
+  what it writes; that remains pawntidy's job. Run `pawntidy --write` after `--fix` when the layout
+  matters.
+- **The file's bytes are kept.** A byte order mark stays, and so do the line endings: a line break
+  in the new text of a fix is written with the line ending of the file.
+- **Files are written safely.** A file is written as pawntidy's `--write` writes it (see [Writing
+  files](pawntidy.md#writing-files)): through a temporary file in the same directory, with the old
+  file's permissions, so it is never half written, and a symbolic link is written through to its
+  target. Files that no fix changed are not touched.
+
+### Safe and unsafe fixes
+
+A safe fix keeps what the code does: `delete g_hTimer;` closes the handle just as
+`CloseHandle(g_hTimer);` does. An unsafe fix changes what the code does, usually to what the author
+meant: the fix of `Bugs::RequireInclusiveMaxClients` turns `i < MaxClients` into `i <= MaxClients`,
+so the loop then also visits the last client.
+That is the point of the fix, but someone should look at each such change, so unsafe fixes are not
+applied unless you ask for them.
+
+| Fix | Mark without `--fix` | Applied by `--fix` |
+|---|---|---|
+| safe | `[fix]` | always |
+| unsafe | `[unsafe fix]` | only with `--unsafe-fixes`, or with `unsafe_fixes = true` in the policy's section |
+
+`--unsafe-fixes` allows the unsafe fixes of every policy in the run. `unsafe_fixes = true` in a
+[policy section](#policy-sections) allows those of one policy, in every run with `--fix` that uses
+the configuration file:
+
+```toml
+[policies."Bugs::RequireInclusiveMaxClients"]
+unsafe_fixes = true
+```
+
+A policy declares which kinds of fixes it has: only safe ones, only unsafe ones, or both.
+[`--explain`](#--explain) shows the declaration as the line `Fixes:` (`safe`, `unsafe` or `both`),
+and [`--print-config-template`](#--print-config-template) adds a line `# unsafe_fixes = false` to
+the section of every policy whose fixes can be unsafe. Once allowed, an unsafe fix of a violation
+is marked `[fix]` like a safe one.
+
+### How fixes are applied
+
+The fixes of one file may touch the same code, and one fix may change the code another fix was
+made for. So pawncritic applies them in rounds, and checks the file again after each round:
+
+1. A round takes the fixes the run allows, in order of position in the file. A fix that would leave
+   the text as it is, is left out. A fix that overlaps a fix taken before, or starts at the same
+   byte, is left for the next round.
+2. The round's fixes are applied together and the result is parsed. When it has more syntax errors
+   than the text before the round, pawncritic finds the fixes to blame by halving the set: a half
+   that parses no worse is applied, a half that does is halved again, and a single fix that makes
+   the file parse worse is left out. A fix that overlapped only fixes that were left out gets its
+   turn in the same round.
+3. The policies that can fix something in this run check the fixed text. Their violations and
+   fixes, now on the new text, are what the next round works on.
+4. Fixing ends when no fix is left to apply, or when none of the fixes left can be applied. When
+   any fix was applied, every chosen policy checks the final text, and its violations are the ones
+   reported.
+
+`Fixed <n> violations in <m> files.` counts the fixes applied in all rounds, one per violation.
+
+When the fixes of a file would still change it after 10 rounds, they do not settle, usually because
+a fix brings back the violation it removes. The file is then left as it was read, the report holds
+its violations as without fixing, and each policy whose fixes were still pending is reported as
+failed on the file: `pawncritic: error: <path>: policy <name> failed: its fixes did not settle
+within 10 rounds; the file is left unchanged`. The exit status is then 2.
+
+### What is not fixed
+
+- **Silenced violations.** A violation that a [`no critic` annotation](#annotations) silences is not
+  fixed either. With `--force` it is reported and fixed like any other.
+- **Unsafe fixes that are not allowed.** They are reported with the mark `[unsafe fix]`.
+- **Fixes that could not be applied.** A fix that made the file parse worse, that left the text as
+  it was, or whose fixes did not settle, is not applied. Its violation is reported with the mark
+  `[fix failed]`, and the line after the summary counts these fixes, such as
+  `2 fixes could not be applied.`
+- **Violations without a fix.** Most policies have no fixes; their violations are reported as
+  usual.
+- **Files that could not be read.** A file that is not UTF-8 is reported as without `--fix` and
+  stays as it is.
+
+### Standard input and diffs
+
+With `-` as the path, `--fix` writes the whole fixed text to standard output and the report to
+standard error. The text is written also when no fix applied, so an editor can always replace its
+buffer with it. When the input could not be read, for example because it is not UTF-8, standard
+output stays empty.
+
+```sh
+pawncritic --fix --stdin-filename scripting/example.sp - < scripting/example.sp > fixed.sp
+```
+
+With `--diff`, `--fix` changes no file. It writes a unified diff of every file a fix would change to
+standard output, with three lines of context, and the report to standard error. The report is the
+one `--fix` would give: the violations left after fixing, at their positions in the fixed text.
+
+- A relative path is written with the prefixes `a/` and `b/`, so `git apply` takes the diff when
+  pawncritic runs at the root of the repository. An absolute path is written as it is.
+- With `-` as the path, the diff names the text by its `--stdin-filename` name.
+- `--color` colors the diff as it colors the `human` format. When the diff is colored or goes to a
+  terminal, control characters in it are made printable; written to a file or a pipe, it holds the
+  exact bytes.
+- Without changes, standard output stays empty.
+
+```sh
+pawncritic --fix --diff scripting/ > fixes.patch
+git apply fixes.patch
+```
+
+When the report goes to standard error, `--color auto` colors it when standard error is a terminal.
+
+### Exit status with `--fix`
+
+The exit status comes from the violations left after fixing: 0 when none is left, 1 when some are.
+It is 2 for the same reasons as without `--fix` (see [Exit status](#exit-status)), also when the
+fixes of a file did not settle (see [How fixes are applied](#how-fixes-are-applied)), and when a
+file could not be written. Such a file stays as it was and is reported as
+`pawncritic: error: <path>: cannot write: <reason>`; the other files are written. With `--diff` or
+`-`, no file is written.
+
 ## Command line options
 
 Every option of `pawncritic --help`, grouped as the help groups them. Command line options override
@@ -939,6 +1138,16 @@ How these options work together is described in [Which policies run](#which-poli
 | `--config <file>` | Use this configuration file for every checked file, instead of the nearest `.pawncritic.toml`. The file is read before anything is checked. If it cannot be read or is invalid, the run ends with exit status 2. |
 | `--no-config` | Use no configuration file: the defaults apply to every file. |
 
+### Options for fixing
+
+How fixing works is described in [Fixing](#fixing).
+
+| Option | Effect |
+|---|---|
+| `--fix` | Apply the fixes of the violations and rewrite the files; report the violations left. With `-` as the path, write the fixed text to standard output and the report to standard error. |
+| `--unsafe-fixes` | With `--fix`, also apply the [unsafe fixes](#safe-and-unsafe-fixes) of every policy. Requires `--fix`. |
+| `--diff` | With `--fix`, change no file: write the fixes as a unified diff to standard output and the report to standard error. Requires `--fix`. |
+
 ### Output options
 
 The formats and these options are described in detail in [Output formats](output-formats.md).
@@ -947,7 +1156,7 @@ The formats and these options are described in detail in [Output formats](output
 |---|---|
 | `-f <format>`, `--format <format>` | The output format: `human` (the default), `gcc`, `json`, `lsp`, `sarif`, `checkstyle` or `github`. |
 | `--template <template>` | Write each violation with this template instead of a format. [`--help-template`](#--help-template) lists the placeholders. An unknown placeholder or a lone `%` at the end is an error with exit status 2. |
-| `--color <when>` | Color the `human` format: `auto` (the default), `always` or `never`. `auto` colors when standard output is a terminal, `NO_COLOR` is unset or empty, and `TERM` is not `dumb`. |
+| `--color <when>` | Color the `human` format and the diff of `--fix --diff`: `auto` (the default), `always` or `never`. `auto` colors when the output goes to a terminal, `NO_COLOR` is unset or empty, and `TERM` is not `dumb`. The output is standard output, or standard error for the report of `--fix --diff` and `--fix -`. |
 | `--no-snippets` | Leave the snippets out of the `human` format. |
 | `--statistics` | Add the number of violations per policy to the `human` format. |
 | `-q`, `--quiet` | Leave the summary line out of the `human` format. |
@@ -977,6 +1186,7 @@ Each of these combinations is an error with exit status 2:
 - `--template` with `--format`;
 - `--config` with `--no-config`;
 - `--anonymous` without `--dump-tree`;
+- `--unsafe-fixes` or `--diff` without `--fix`;
 - `--stdin-filename` without `-` as the path, when files are checked:
   ``pawncritic: error: --stdin-filename needs `-` as the path``;
 - `-` with any other path:
@@ -1058,10 +1268,11 @@ Themes added with `add_themes` in the configuration file are not listed.
 
 ### `--explain`
 
-`--explain <policy>` prints what a policy reports, why, which file kinds it applies to, where it
-comes from, and its options. `<policy>` is the full name, or the part after the last `::`, ignoring
-case: `ProhibitCloseHandle`, `prohibitclosehandle` and `Modern::ProhibitCloseHandle` all name
-`Modern::ProhibitCloseHandle`. A part of a name (`CloseHandle`) does not. When several policies have
+`--explain <policy>` prints what a policy reports, why, which file kinds it applies to, which kinds
+of fixes it has, where it comes from, and its options. `<policy>` is the full name, or the part
+after the last `::`, ignoring case: `ProhibitCloseHandle`, `prohibitclosehandle` and
+`Modern::ProhibitCloseHandle` all name `Modern::ProhibitCloseHandle`. A part of a name
+(`CloseHandle`) does not. When several policies have
 the name, all of them are explained.
 
 ```
@@ -1072,17 +1283,23 @@ Bugs::RequireInclusiveMaxClients
 Severity: 4 (stern)
 Themes:   bugs, core
 Files:    sp, inc
+Fixes:    unsafe
 Source:   built-in policy Bugs/RequireInclusiveMaxClients.lua
 
   Client indices run from 1 to `MaxClients` inclusive. A loop with `i < MaxClients` never
   reaches the last slot, a bug that only shows on a full server. Loop with
-  `for (int client = 1; client <= MaxClients; client++)`.
+  `for (int client = 1; client <= MaxClients; client++)`. The unsafe fix turns the comparison
+  inclusive, `i < MaxClients` into `i <= MaxClients` and `MaxClients > i` into `MaxClients >= i`;
+  a loop that starts at 0 then also visits index 0 and MaxClients.
 ```
 
 - `Severity:` is the severity from the configuration file's [policy section](#policy-sections) when
   the file has one for the policy, whether the current choice of policies runs it or not; otherwise
   the policy's own severity.
 - `Themes:` are the policy's own themes and those its policy section adds with `add_themes`, sorted.
+- `Fixes:`, between `Files:` and `Source:`, appears only for a policy that has [fixes](#fixing):
+  `safe`, `unsafe` or `both`, the kinds of fixes the policy declares (see [Safe and unsafe
+  fixes](#safe-and-unsafe-fixes)).
 - `Source:` is `built-in policy <file>` for a built-in Lua policy and `built-in native policy` for a
   native policy. For a custom policy it is the path of its file. For a directory from
   `policy_paths`, that is the configuration file's directory joined with the entry: absolute when
@@ -1115,6 +1332,13 @@ Every commented key shows its default, except the `theme` line, which shows an e
 is unset by default. With every key uncommented except `theme = ...`, the file configures exactly
 the defaults.
 
+The section of a policy whose fixes can be unsafe (it declares `unsafe` or `both`) has one more
+line, after `add_themes`:
+
+```toml
+# unsafe_fixes = false          # let --fix apply the fixes that change what the code does
+```
+
 ```
 $ pawncritic --print-config-template
 # .pawncritic.toml: the nearest one above a file applies to it.
@@ -1138,6 +1362,7 @@ $ pawncritic --print-config-template
 # enabled = true
 # severity = 4
 # add_themes = []
+# unsafe_fixes = false          # let --fix apply the fixes that change what the code does
 
 # a client index passed to a delayed callback; pass the user id instead
 # [policies."Bugs::RequireUserIdInTimers"]
@@ -1197,8 +1422,8 @@ Prints the placeholders of [`--template`](output-formats.md#--template).
 
 | Status | Meaning |
 |---:|---|
-| 0 | Every file was checked by every chosen policy, and no violation was found. |
-| 1 | Every file was checked by every chosen policy, and violations were found. |
+| 0 | Every file was checked by every chosen policy, and no violation was found (with `--fix`: none was left after fixing). |
+| 1 | Every file was checked by every chosen policy, and violations were found (with `--fix`: some were left after fixing). |
 | 2 | The result is incomplete, or the command was wrong. |
 
 Status 2 wins over status 1: a run that finds violations and also has a problem exits with 2. A
@@ -1217,6 +1442,8 @@ script or CI job that should fail only on problems, not on violations, can test 
   policies](writing-policies.md#loading-custom-policies));
 - a policy that fails on a file;
 - an internal error of pawncritic on a file;
+- with `--fix`, fixes that do not settle within 10 rounds, or a file that cannot be written (see
+  [Exit status with `--fix`](#exit-status-with---fix));
 - after the last file, an internal error of pawncritic while closing the policies' Lua states, or
   closing them taking more than 10 seconds;
 - for the [information options](#information-options): a problem with a policy or the configuration
@@ -1224,9 +1451,9 @@ script or CI job that should fail only on problems, not on violations, can test 
 
 Every problem is written to standard error. The argument parser's errors start with `error:`:
 unknown options, wrong values, and the combinations of `--severity` and its shortcuts, `--template`
-with `--format`, `--config` with `--no-config`, and `--anonymous` without `--dump-tree`. Every other
-error starts with `pawncritic: error:`. A mistake in a configuration file adds the lines that show
-where it is.
+with `--format`, `--config` with `--no-config`, `--anonymous` without `--dump-tree`, and
+`--unsafe-fixes` or `--diff` without `--fix`. Every other error starts with `pawncritic: error:`. A
+mistake in a configuration file adds the lines that show where it is.
 
 These problems stop the run before any file is checked: a wrong command line, a path that does not
 exist or is neither a file nor a directory, a directory that cannot be listed, and a configuration
@@ -1244,57 +1471,58 @@ file](writing-policies.md#failures-while-checking-a-file).
 pawncritic has 47 built-in policies: 45 written in Lua (in `crates/pawncritic/policies/`) and two
 [native policies](policies.md#native-policies) written in Rust, `Core::RequireParsableCode` and
 `CodeLayout::RequireTidyCode`. Each summary links to the policy's entry in [Built-in
-policies](policies.md), with an example and its options.
+policies](policies.md), with an example and its options. The `Fix` column names the kinds of
+[fixes](#fixing) a policy has: `safe`, `unsafe` or `both`; it is empty for a policy without fixes.
 
-| Policy | Severity | Themes | Summary |
-|---|---:|---|---|
-| `Bugs::RequireInclusiveMaxClients` | 4 | `bugs`, `core` | [the loop stops before the last client; client indices run from 1 to MaxClients](policies.md#bugsrequireinclusivemaxclients) |
-| `Bugs::RequireUserIdInTimers` | 3 | `bugs`, `core` | [a client index passed to a delayed callback; pass the user id instead](policies.md#bugsrequireuseridintimers) |
-| `CodeLayout::ProhibitLongLines` | 2 | `core`, `layout`, `tidy` | [the line is longer than the limit](policies.md#codelayoutprohibitlonglines) |
-| `CodeLayout::ProhibitMixedIndentation` | 4 | `core`, `layout`, `tidy` | [mixed indentation; indent with either tabs or spaces, not both](policies.md#codelayoutprohibitmixedindentation) |
-| `CodeLayout::ProhibitTrailingWhitespace` | 2 | `core`, `layout`, `tidy` | [the line ends in whitespace](policies.md#codelayoutprohibittrailingwhitespace) |
-| `CodeLayout::RequireBracedBlocks` | 3 | `core`, `layout`, `tidy` | [the body of a condition or loop is not in braces](policies.md#codelayoutrequirebracedblocks) |
-| `CodeLayout::RequireSameLineBraces` | 3 | `core`, `layout`, `tidy` | [the opening brace is not on the line of its statement](policies.md#codelayoutrequiresamelinebraces) |
-| `CodeLayout::RequireTidyCode` | 1 | `core`, `layout`, `tidy` | [the file is not formatted as pawntidy formats it](policies.md#codelayoutrequiretidycode) |
-| `Complexity::ProhibitLongFiles` | 3 | `complexity`, `core`, `philosophy` | [the file has too many lines](policies.md#complexityprohibitlongfiles) |
-| `Complexity::ProhibitLongFunctions` | 3 | `complexity`, `core`, `philosophy` | [the function has too many lines](policies.md#complexityprohibitlongfunctions) |
-| `Core::RequireParsableCode` | 5 | `bugs`, `core` | [the parser cannot read this code](policies.md#corerequireparsablecode) |
-| `Malicious::ProhibitClientSlowhack` | 5 | `core`, `malicious`, `security` | [the plugin runs a command on a player's game that changes or leaves it](policies.md#maliciousprohibitclientslowhack) |
-| `Malicious::ProhibitDangerousDownloads` | 5 | `core`, `malicious`, `security` | [the plugin makes players download a config file or a program](policies.md#maliciousprohibitdangerousdownloads) |
-| `Malicious::ProhibitObfuscatedStrings` | 5 | `core`, `malicious`, `security` | [text is hidden from the reader](policies.md#maliciousprohibitobfuscatedstrings) |
-| `Malicious::ProhibitPasswordConVars` | 5 | `core`, `malicious`, `security` | [the code names the RCON password ConVar](policies.md#maliciousprohibitpasswordconvars) |
-| `Malicious::ProhibitSteamIdBackdoors` | 5 | `core`, `malicious`, `security` | [a hard-coded SteamID in a function that grants admin rights](policies.md#maliciousprohibitsteamidbackdoors) |
-| `Malicious::ProhibitVguiCommandBypass` | 5 | `core`, `malicious`, `security` | [a VGUI panel with a `cmd` key runs a command on the player's game](policies.md#maliciousprohibitvguicommandbypass) |
-| `Modern::ProhibitCloseHandle` | 4 | `core`, `modern` | [`CloseHandle()` is superseded by `delete`](policies.md#modernprohibitclosehandle) |
-| `Modern::ProhibitDeprecatedFunctions` | 4 | `bugs`, `core`, `modern` | [SourceMod marks this function as deprecated](policies.md#modernprohibitdeprecatedfunctions) |
-| `Modern::ProhibitFunctagAndFuncenum` | 4 | `core`, `modern` | [`functag` and `funcenum` are obsolete; use `typedef` and `typeset`](policies.md#modernprohibitfunctagandfuncenum) |
-| `Modern::ProhibitLegacyApiFunctions` | 3 | `core`, `modern` | [a function of the old handle API; use its methodmap member](policies.md#modernprohibitlegacyapifunctions) |
-| `Modern::ProhibitOldDeclarations` | 4 | `core`, `modern` | [old-style declaration; declare the variable with its type, as in `int count = 0;`](policies.md#modernprohibitolddeclarations) |
-| `Modern::ProhibitOldTypeTags` | 4 | `core`, `modern` | [old-style type tag; use the type instead](policies.md#modernprohibitoldtypetags) |
-| `Modern::ProhibitTagCasts` | 4 | `core`, `modern` | [old-style tag cast; use `view_as<Type>(value)`](policies.md#modernprohibittagcasts) |
-| `Modern::RequireNewDecls` | 4 | `core`, `modern` | [the file lacks `#pragma newdecls required`](policies.md#modernrequirenewdecls) |
-| `Modern::RequireSemicolons` | 4 | `core`, `modern` | [the file lacks `#pragma semicolon 1`](policies.md#modernrequiresemicolons) |
-| `NamingConventions::RequireGlobalPrefix` | 1 | `core`, `naming` | [a global variable without the global prefix](policies.md#namingconventionsrequireglobalprefix) |
-| `Philosophy::ProhibitBareHandle` | 3 | `core`, `modern`, `philosophy` | [a `Handle` variable holds a handle that has a methodmap; declare it with the methodmap](policies.md#philosophyprohibitbarehandle) |
-| `Philosophy::ProhibitDeepNesting` | 3 | `core`, `philosophy` | [conditions and loops are nested too deeply](policies.md#philosophyprohibitdeepnesting) |
-| `Philosophy::ProhibitElseAfterReturn` | 2 | `core`, `philosophy` | [`else` after a branch that leaves; drop the `else` and unindent its body](policies.md#philosophyprohibitelseafterreturn) |
-| `Philosophy::ProhibitEmptyBlocks` | 3 | `core`, `philosophy` | [an empty block silently does nothing](policies.md#philosophyprohibitemptyblocks) |
-| `Philosophy::ProhibitHiddenGlobalMutation` | 2 | `core`, `philosophy` | [a void function changes global state as a side effect](policies.md#philosophyprohibithiddenglobalmutation) |
-| `Philosophy::ProhibitMeaninglessNames` | 2 | `core`, `naming`, `philosophy` | [the name says nothing about its purpose](policies.md#philosophyprohibitmeaninglessnames) |
-| `Philosophy::RequireBooleanPredicateNames` | 1 | `core`, `naming`, `philosophy` | [a function returning bool should be named as a question](policies.md#philosophyrequirebooleanpredicatenames) |
-| `Philosophy::RequireEarlyExit` | 2 | `core`, `philosophy` | [the rest of the body is wrapped in a condition; return or continue early instead](policies.md#philosophyrequireearlyexit) |
-| `Security::ProhibitAbsolutePaths` | 4 | `core`, `security` | [an absolute path reaches outside the game directory](policies.md#securityprohibitabsolutepaths) |
-| `Security::ProhibitCodeFileWrites` | 4 | `core`, `security` | [the plugin writes, deletes or renames a file of code](policies.md#securityprohibitcodefilewrites) |
-| `Security::ProhibitCommandInjection` | 5 | `core`, `security` | [client input goes into a command](policies.md#securityprohibitcommandinjection) |
-| `Security::ProhibitHardcodedEndpoints` | 4 | `core`, `security` | [the plugin connects to an address written into the code](policies.md#securityprohibithardcodedendpoints) |
-| `Security::ProhibitNonLiteralFormat` | 4 | `bugs`, `core`, `security` | [the format is a variable; a `%` in it is read as a format specifier](policies.md#securityprohibitnonliteralformat) |
-| `Security::ProhibitPathTraversal` | 5 | `core`, `security` | [the path climbs out of the game directory](policies.md#securityprohibitpathtraversal) |
-| `Security::ProhibitSecretFileAccess` | 4 | `core`, `security` | [the plugin opens a file with credentials](policies.md#securityprohibitsecretfileaccess) |
-| `Security::ProhibitServerControlCommands` | 4 | `core`, `security` | [the plugin loads code or stops the server with a server command](policies.md#securityprohibitservercontrolcommands) |
-| `Security::ProhibitShellExecution` | 4 | `core`, `security` | [the plugin runs a program on the server's machine](policies.md#securityprohibitshellexecution) |
-| `Security::ProhibitSqlInjection` | 5 | `bugs`, `core`, `security` | [client input goes into an SQL query unescaped](policies.md#securityprohibitsqlinjection) |
-| `Variables::RequireLateDeclarations` | 3 | `core`, `philosophy`, `variables` | [the variable is declared long before it is used](policies.md#variablesrequirelatedeclarations) |
-| `Variables::RequireNarrowDeclarations` | 3 | `core`, `philosophy`, `variables` | [the variable is used only inside a nested block](policies.md#variablesrequirenarrowdeclarations) |
+| Policy | Severity | Themes | Fix | Summary |
+|---|---:|---|---|---|
+| `Bugs::RequireInclusiveMaxClients` | 4 | `bugs`, `core` | unsafe | [the loop stops before the last client; client indices run from 1 to MaxClients](policies.md#bugsrequireinclusivemaxclients) |
+| `Bugs::RequireUserIdInTimers` | 3 | `bugs`, `core` | | [a client index passed to a delayed callback; pass the user id instead](policies.md#bugsrequireuseridintimers) |
+| `CodeLayout::ProhibitLongLines` | 2 | `core`, `layout`, `tidy` | | [the line is longer than the limit](policies.md#codelayoutprohibitlonglines) |
+| `CodeLayout::ProhibitMixedIndentation` | 4 | `core`, `layout`, `tidy` | | [mixed indentation; indent with either tabs or spaces, not both](policies.md#codelayoutprohibitmixedindentation) |
+| `CodeLayout::ProhibitTrailingWhitespace` | 2 | `core`, `layout`, `tidy` | | [the line ends in whitespace](policies.md#codelayoutprohibittrailingwhitespace) |
+| `CodeLayout::RequireBracedBlocks` | 3 | `core`, `layout`, `tidy` | | [the body of a condition or loop is not in braces](policies.md#codelayoutrequirebracedblocks) |
+| `CodeLayout::RequireSameLineBraces` | 3 | `core`, `layout`, `tidy` | | [the opening brace is not on the line of its statement](policies.md#codelayoutrequiresamelinebraces) |
+| `CodeLayout::RequireTidyCode` | 1 | `core`, `layout`, `tidy` | | [the file is not formatted as pawntidy formats it](policies.md#codelayoutrequiretidycode) |
+| `Complexity::ProhibitLongFiles` | 3 | `complexity`, `core`, `philosophy` | | [the file has too many lines](policies.md#complexityprohibitlongfiles) |
+| `Complexity::ProhibitLongFunctions` | 3 | `complexity`, `core`, `philosophy` | | [the function has too many lines](policies.md#complexityprohibitlongfunctions) |
+| `Core::RequireParsableCode` | 5 | `bugs`, `core` | | [the parser cannot read this code](policies.md#corerequireparsablecode) |
+| `Malicious::ProhibitClientSlowhack` | 5 | `core`, `malicious`, `security` | | [the plugin runs a command on a player's game that changes or leaves it](policies.md#maliciousprohibitclientslowhack) |
+| `Malicious::ProhibitDangerousDownloads` | 5 | `core`, `malicious`, `security` | | [the plugin makes players download a config file or a program](policies.md#maliciousprohibitdangerousdownloads) |
+| `Malicious::ProhibitObfuscatedStrings` | 5 | `core`, `malicious`, `security` | both | [text is hidden from the reader](policies.md#maliciousprohibitobfuscatedstrings) |
+| `Malicious::ProhibitPasswordConVars` | 5 | `core`, `malicious`, `security` | | [the code names the RCON password ConVar](policies.md#maliciousprohibitpasswordconvars) |
+| `Malicious::ProhibitSteamIdBackdoors` | 5 | `core`, `malicious`, `security` | | [a hard-coded SteamID in a function that grants admin rights](policies.md#maliciousprohibitsteamidbackdoors) |
+| `Malicious::ProhibitVguiCommandBypass` | 5 | `core`, `malicious`, `security` | | [a VGUI panel with a `cmd` key runs a command on the player's game](policies.md#maliciousprohibitvguicommandbypass) |
+| `Modern::ProhibitCloseHandle` | 4 | `core`, `modern` | safe | [`CloseHandle()` is superseded by `delete`](policies.md#modernprohibitclosehandle) |
+| `Modern::ProhibitDeprecatedFunctions` | 4 | `bugs`, `core`, `modern` | | [SourceMod marks this function as deprecated](policies.md#modernprohibitdeprecatedfunctions) |
+| `Modern::ProhibitFunctagAndFuncenum` | 4 | `core`, `modern` | | [`functag` and `funcenum` are obsolete; use `typedef` and `typeset`](policies.md#modernprohibitfunctagandfuncenum) |
+| `Modern::ProhibitLegacyApiFunctions` | 3 | `core`, `modern` | | [a function of the old handle API; use its methodmap member](policies.md#modernprohibitlegacyapifunctions) |
+| `Modern::ProhibitOldDeclarations` | 4 | `core`, `modern` | safe | [old-style declaration; declare the variable with its type, as in `int count = 0;`](policies.md#modernprohibitolddeclarations) |
+| `Modern::ProhibitOldTypeTags` | 4 | `core`, `modern` | safe | [old-style type tag; use the type instead](policies.md#modernprohibitoldtypetags) |
+| `Modern::ProhibitTagCasts` | 4 | `core`, `modern` | safe | [old-style tag cast; use `view_as<Type>(value)`](policies.md#modernprohibittagcasts) |
+| `Modern::RequireNewDecls` | 4 | `core`, `modern` | unsafe | [the file lacks `#pragma newdecls required`](policies.md#modernrequirenewdecls) |
+| `Modern::RequireSemicolons` | 4 | `core`, `modern` | unsafe | [the file lacks `#pragma semicolon 1`](policies.md#modernrequiresemicolons) |
+| `NamingConventions::RequireGlobalPrefix` | 1 | `core`, `naming` | | [a global variable without the global prefix](policies.md#namingconventionsrequireglobalprefix) |
+| `Philosophy::ProhibitBareHandle` | 3 | `core`, `modern`, `philosophy` | | [a `Handle` variable holds a handle that has a methodmap; declare it with the methodmap](policies.md#philosophyprohibitbarehandle) |
+| `Philosophy::ProhibitDeepNesting` | 3 | `core`, `philosophy` | | [conditions and loops are nested too deeply](policies.md#philosophyprohibitdeepnesting) |
+| `Philosophy::ProhibitElseAfterReturn` | 2 | `core`, `philosophy` | | [`else` after a branch that leaves; drop the `else` and unindent its body](policies.md#philosophyprohibitelseafterreturn) |
+| `Philosophy::ProhibitEmptyBlocks` | 3 | `core`, `philosophy` | | [an empty block silently does nothing](policies.md#philosophyprohibitemptyblocks) |
+| `Philosophy::ProhibitHiddenGlobalMutation` | 2 | `core`, `philosophy` | | [a void function changes global state as a side effect](policies.md#philosophyprohibithiddenglobalmutation) |
+| `Philosophy::ProhibitMeaninglessNames` | 2 | `core`, `naming`, `philosophy` | | [the name says nothing about its purpose](policies.md#philosophyprohibitmeaninglessnames) |
+| `Philosophy::RequireBooleanPredicateNames` | 1 | `core`, `naming`, `philosophy` | | [a function returning bool should be named as a question](policies.md#philosophyrequirebooleanpredicatenames) |
+| `Philosophy::RequireEarlyExit` | 2 | `core`, `philosophy` | | [the rest of the body is wrapped in a condition; return or continue early instead](policies.md#philosophyrequireearlyexit) |
+| `Security::ProhibitAbsolutePaths` | 4 | `core`, `security` | | [an absolute path reaches outside the game directory](policies.md#securityprohibitabsolutepaths) |
+| `Security::ProhibitCodeFileWrites` | 4 | `core`, `security` | | [the plugin writes, deletes or renames a file of code](policies.md#securityprohibitcodefilewrites) |
+| `Security::ProhibitCommandInjection` | 5 | `core`, `security` | | [client input goes into a command](policies.md#securityprohibitcommandinjection) |
+| `Security::ProhibitHardcodedEndpoints` | 4 | `core`, `security` | | [the plugin connects to an address written into the code](policies.md#securityprohibithardcodedendpoints) |
+| `Security::ProhibitNonLiteralFormat` | 4 | `bugs`, `core`, `security` | unsafe | [the format is a variable; a `%` in it is read as a format specifier](policies.md#securityprohibitnonliteralformat) |
+| `Security::ProhibitPathTraversal` | 5 | `core`, `security` | | [the path climbs out of the game directory](policies.md#securityprohibitpathtraversal) |
+| `Security::ProhibitSecretFileAccess` | 4 | `core`, `security` | | [the plugin opens a file with credentials](policies.md#securityprohibitsecretfileaccess) |
+| `Security::ProhibitServerControlCommands` | 4 | `core`, `security` | | [the plugin loads code or stops the server with a server command](policies.md#securityprohibitservercontrolcommands) |
+| `Security::ProhibitShellExecution` | 4 | `core`, `security` | | [the plugin runs a program on the server's machine](policies.md#securityprohibitshellexecution) |
+| `Security::ProhibitSqlInjection` | 5 | `bugs`, `core`, `security` | | [client input goes into an SQL query unescaped](policies.md#securityprohibitsqlinjection) |
+| `Variables::RequireLateDeclarations` | 3 | `core`, `philosophy`, `variables` | | [the variable is declared long before it is used](policies.md#variablesrequirelatedeclarations) |
+| `Variables::RequireNarrowDeclarations` | 3 | `core`, `philosophy`, `variables` | | [the variable is used only inside a nested block](policies.md#variablesrequirenarrowdeclarations) |
 
 Next: every policy with an example in [Built-in policies](policies.md), the output formats in
 [Output formats](output-formats.md), and policies of your own in [Writing

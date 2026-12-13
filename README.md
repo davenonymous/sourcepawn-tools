@@ -19,12 +19,13 @@ scripting/greeter.sp:44:79: [5] `name` holds client input and goes into a query 
       |                                                                                  ^^^^
       = hint: format the query with Database.Format()
 
-scripting/greeter.sp:57:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+scripting/greeter.sp:57:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
    57 |     for (new i = 1; i < MaxClients; i++)
       |                     ^^^^^^^^^^^^^^
       = hint: compare with `<= MaxClients`
 
 2 violations in 1 of 1 file (1 of severity 5, 1 of severity 4).
+1 violation can be fixed with --fix --unsafe-fixes.
 ```
 
 This is `greeter.sp` from the [tutorial](docs/tutorial-modernizing-a-plugin.md): a player can change
@@ -58,6 +59,9 @@ the database query with a command argument, and the last player on a full server
 - **`no critic` annotations.** A `// no critic (PolicyName)` comment silences a policy where a
   violation is deliberate, with the reason next to the code. See
   [Annotations](docs/pawncritic.md#annotations).
+- **Fixes.** Policies can attach a fix to a violation, and `pawncritic --fix` applies them and
+  rewrites the files, or shows them as a diff with `--fix --diff`. Fixes that change what the code
+  does are applied only on request (`--unsafe-fixes`). See [Fixing](docs/pawncritic.md#fixing).
 - **Plugin vetting.** `--theme malicious` looks for backdoors, password theft, attacks on players'
   games and hidden text in a plugin someone else wrote. See [Vetting a third-party
   plugin](docs/vetting-plugins.md). These policies are heuristics: a clean run does not prove a
@@ -104,22 +108,25 @@ scripting/example.sp:11:1: [4] mixed indentation; 1 line is not indented with ta
       | ^^^^
       = hint: line 11 differs; run `pawntidy --write scripting/example.sp` with indent_style = "tabs" in .pawntidy.toml
 
-scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+scripting/example.sp:16:18: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
    16 |     for (int i = 1; i < MaxClients; i++) {
       |                     ^^^^^^^^^^^^^^
       = hint: compare with `<= MaxClients`
 
-scripting/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle
+scripting/example.sp:26:3: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle [fix]
    26 |         CloseHandle(g_hTimer);
       |         ^^^^^^^^^^^^^^^^^^^^^
       = hint: delete g_hTimer;
 
 3 violations in 1 of 1 file (3 of severity 4).
+1 violation can be fixed with --fix; 1 more with --unsafe-fixes.
 ```
 
 Each violation names its place, its severity in brackets, the message and the policy. The hint below
-the line of code suggests a fix. The exit status is 0 without violations, 1 with violations, and 2
-when something could not be checked.
+the line of code suggests what to write instead. `[fix]` marks a violation that `--fix` can remove
+by itself, and `[unsafe fix]` one whose fix changes what the code does, which `--fix` applies only
+with `--unsafe-fixes`. The exit status is 0 without violations, 1 with violations, and 2 when something
+could not be checked.
 
 **2. Learn about a policy.** `--explain` tells what a policy reports, why, and its options:
 
@@ -131,23 +138,40 @@ Modern::ProhibitCloseHandle
 Severity: 4 (stern)
 Themes:   core, modern
 Files:    sp, inc
+Fixes:    safe
 Source:   built-in policy Modern/ProhibitCloseHandle.lua
 
   `delete handle;` closes a handle and sets the variable to `null`, so the variable can never
   point to a closed handle. `CloseHandle(handle)` leaves the stale value behind, and a second
-  close or a later use fails at run time.
+  close or a later use fails at run time. The fix turns a call that is a statement of its
+  own into `delete` when its argument is a variable, array element or enum struct field
+  whose declaration in the file gives a type `delete` takes: not `any`, `int`, `float`,
+  `bool` or `char` (an old declaration without a tag is an `int`), not a `const`, and, when
+  the file defines the type, a methodmap with a destructor or one that inherits from
+  `Handle` or from a methodmap the file does not define.
 ```
 
 `pawncritic --list` lists every policy with its severity and themes.
 
-**3. Silence a deliberate violation.** A `no critic` annotation silences policies on its line, with
+**3. Apply the fixes.** `--fix --diff` shows what `--fix` would change, and `--fix` rewrites the
+files. Here only the policy of `CloseHandle()` runs, so the change can be reviewed on its own:
+
+```
+$ pawncritic --fix --single-policy CloseHandle scripting/example.sp
+Fixed 1 violation in 1 file.
+No violations in 1 file.
+```
+
+Fixes change only the code of their violation; the layout is pawntidy's job (step 5).
+
+**4. Silence a deliberate violation.** A `no critic` annotation silences policies on its line, with
 the reason next to the code:
 
 ```sourcepawn
 ServerCommand("sm plugins reload %s", name); // no critic (ProhibitServerControlCommands) - this is the plugin manager
 ```
 
-**4. Format the plugin.** `pawntidy --check` lists the files that would change, `--diff` shows how,
+**5. Format the plugin.** `pawntidy --check` lists the files that would change, `--diff` shows how,
 and `--write` rewrites them:
 
 ```
@@ -159,7 +183,7 @@ reformatted scripting/example.sp
 1 file reformatted, 0 files left unchanged.
 ```
 
-**5. Configure the project.** Put a `.pawncritic.toml` at the root of the repository, so every run
+**6. Configure the project.** Put a `.pawncritic.toml` at the root of the repository, so every run
 checks the same way. `pawncritic --print-config-template` prints one with every key at its default.
 For example:
 
@@ -171,7 +195,7 @@ theme = "!tidy"          # pawntidy checks the layout
 max_depth = 4
 ```
 
-**6. Run it in CI and in your editor.** See [GitHub Action](#github-action) below and [Editors and
+**7. Run it in CI and in your editor.** See [GitHub Action](#github-action) below and [Editors and
 CI](docs/editors-and-ci.md).
 
 For a realistic plugin from start to finish, follow the
@@ -190,9 +214,10 @@ For a realistic plugin from start to finish, follow the
 The step downloads the release that matches the action's version, checks its SHA-256, and runs
 pawncritic and `pawntidy --check` over `scripting/`. It writes the violations as GitHub annotations
 on their lines and a job summary. It fails on violations, on files that would change, and on runs
-that could not be completed. With `fail-on-violations: false`, only the last of these fails it. [The
-GitHub Action](docs/github-action.md) describes every input and output, code scanning (SARIF) and
-checking only the changed files of a pull request.
+that could not be completed. With `fail-on-violations: false`, only the last of these fails it. With
+`fix: true`, it also shows what `pawncritic --fix` would change, as a diff in the job summary and a
+patch artifact. [The GitHub Action](docs/github-action.md) describes every input and output, code
+scanning (SARIF) and checking only the changed files of a pull request.
 
 ## Documentation
 

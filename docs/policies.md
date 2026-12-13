@@ -42,6 +42,8 @@ come:
   output.
 - **Fixed:** the same code written so that the policy reports nothing.
 - **Details:** exactly what the policy looks at, and what it leaves alone.
+- **Auto-fix:** for a policy that attaches fixes, what [`--fix`](pawncritic.md#fixing) changes,
+  whether the fix is safe or unsafe, and which cases get no fix.
 - **Message and hint:** the text of its violations. A placeholder such as `<name>` or `<n>` stands
   for the value of the case at hand. "The summary" is the policy's summary, the message in the table
   of [pawncritic.md](pawncritic.md#built-in-policies).
@@ -133,12 +135,13 @@ void AnnounceToAll(const char[] text) {
 
 ```
 $ pawncritic --single-policy RequireInclusiveMaxClients plugin.sp
-plugin.sp:2:23: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients
+plugin.sp:2:23: [4] the loop stops before the last client; client indices run from 1 to MaxClients  Bugs::RequireInclusiveMaxClients [unsafe fix]
     2 |     for (int client = 1; client < MaxClients; client++) {
       |                          ^^^^^^^^^^^^^^^^^^^
       = hint: compare with `<= MaxClients`
 
 1 violation in 1 of 1 file (1 of severity 4).
+1 violation can be fixed with --fix --unsafe-fixes.
 ```
 
 **Fixed:**
@@ -155,6 +158,10 @@ void AnnounceToAll(const char[] text) {
 
 **Details:** reports the condition of a `for` loop that is `X < MaxClients`, `X < GetMaxClients()`,
 `MaxClients > X` or `GetMaxClients() > X`.
+
+**Auto-fix:** unsafe. The comparison becomes inclusive: `<` turns into `<=` and `>` into `>=`. It is
+unsafe because a loop that starts at 0 over an array of `MaxClients` elements then reads past its
+end.
 
 **Message:** the summary. **Hint:** `` compare with `<= MaxClients` ``.
 
@@ -806,12 +813,13 @@ public void OnPluginStart() {
 
 ```
 $ pawncritic --single-policy ProhibitObfuscatedStrings plugin.sp
-plugin.sp:2:19: [5] the text is written as character codes  Malicious::ProhibitObfuscatedStrings
+plugin.sp:2:19: [5] the text is written as character codes  Malicious::ProhibitObfuscatedStrings [unsafe fix]
     2 |     char command[] = { 115, 118, 95, 99, 104, 101, 97, 116, 115, 32, 49 };
       |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
       = hint: write it as a string: "sv_cheats 1"
 
 1 violation in 1 of 1 file (1 of severity 5).
+1 violation can be fixed with --fix --unsafe-fixes.
 ```
 
 **Fixed:**
@@ -829,10 +837,19 @@ public void OnPluginStart() {
   other types, such as lookup tables of `int`, are not checked. One `0` at the end, the terminator
   of a string, is allowed and does not count toward `min_length`.
 - **Escapes.** A string literal with at least `min_escapes` escapes (`\xNN`, `\NNN`) of printable
-  ASCII characters. Escapes of control characters, such as the chat color codes `\x01` to `\x08`, do
-  not count.
+  ASCII characters, read as the compiler reads them: a hex escape takes up to two digits, a decimal
+  escape every digit, and a `;` right after either belongs to it. Escapes of control characters, such
+  as the chat color codes `\x01` to `\x08`, do not count.
 - **Blobs.** A string literal of at least `min_blob_length` characters that are all letters, digits,
   `+` and `/`, optionally followed by `=`: base64 or hex.
+
+**Auto-fix:** safe and unsafe. The safe fix writes the numeric escapes of printable characters in a
+string literal as the characters themselves. An escape stays as written where its character would
+become part of the escape before it, such as `\x3b` (`;`) after `\x01` or `\49` (`1`) after `\1`, and
+the fix is only offered when the new literal has the same value. The unsafe fix turns a char array of character codes
+into a string literal when its size is `[]` or a number with room for the text; it is unsafe because
+the compiler stores the items of such an array differently from a string. Arrays with comments or a
+size that is not a number, files with `#pragma ctrlchar` and blobs get no fix.
 
 **Message:** `the text is written as character codes`, `printable characters are written as escapes`
 or `a long base64 or hex string hides what it holds`. **Hint:** `write it as a string: "<text>"` or
@@ -1033,6 +1050,8 @@ Severity 4 (stern). Themes: `core`, `modern`. No options.
 **Reported:** the hint is the replacement.
 
 ```sourcepawn
+ArrayList g_hPlayers;
+
 public void OnPluginEnd() {
 	CloseHandle(g_hPlayers);
 }
@@ -1040,23 +1059,43 @@ public void OnPluginEnd() {
 
 ```
 $ pawncritic --single-policy ProhibitCloseHandle plugin.sp
-plugin.sp:2:2: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle
-    2 |     CloseHandle(g_hPlayers);
+plugin.sp:4:2: [4] `CloseHandle()` is superseded by `delete`  Modern::ProhibitCloseHandle [fix]
+    4 |     CloseHandle(g_hPlayers);
       |     ^^^^^^^^^^^^^^^^^^^^^^^
       = hint: delete g_hPlayers;
 
 1 violation in 1 of 1 file (1 of severity 4).
+1 violation can be fixed with --fix.
 ```
 
 **Fixed:**
 
 ```sourcepawn
+ArrayList g_hPlayers;
+
 public void OnPluginEnd() {
 	delete g_hPlayers;
 }
 ```
 
 **Details:** reports every call of `CloseHandle()`.
+
+**Auto-fix:** safe. A call that is a statement of its own becomes `delete <argument>;` when the
+compiler accepts `delete` on its argument, as far as the file tells. The argument must be a
+variable, an element of an array, an enum struct field, or `this`, and its declaration in the file
+must give its type:
+
+- A parameter, a local variable declared before the call, or a global; a local hides a global of
+  the same name. A name the file does not declare gets no fix.
+- Not `any`, `int`, `float`, `bool` or `char`, and not an old declaration without a tag, which is
+  an `int`: `CloseHandle(data)` in a timer callback with `any data` stays, since `delete data;`
+  does not compile. Neither does a `const` variable or a whole array.
+- A type from an include, such as `Handle`, `ArrayList` or `Menu`, counts as a handle. A type the
+  file defines must be a methodmap that has a destructor or inherits, through methodmaps of the
+  file, from `Handle` or from a methodmap the file does not define; an enum, an enum struct or
+  another methodmap gets no fix.
+
+A call inside an expression, or with another argument such as a function call, gets no fix.
 
 **Message:** the summary. **Hint:** `delete <argument>;`, with the argument of the call.
 
@@ -1238,19 +1277,20 @@ OnPluginStart() {
 
 ```
 $ pawncritic --single-policy ProhibitOldDeclarations plugin.sp
-plugin.sp:1:1: [4] old-style declaration; declare the variable with its type, as in `int count = 0;`  Modern::ProhibitOldDeclarations
+plugin.sp:1:1: [4] old-style declaration; declare the variable with its type, as in `int count = 0;`  Modern::ProhibitOldDeclarations [fix]
     1 | new g_iCount = 0;
       | ^^^^^^^^^^^^^^^^^
 
-plugin.sp:3:1: [4] function `OnPluginStart` has no return type; declare it, as in `void OnPluginStart(...)`  Modern::ProhibitOldDeclarations
+plugin.sp:3:1: [4] function `OnPluginStart` has no return type; declare it, as in `void OnPluginStart(...)`  Modern::ProhibitOldDeclarations [fix]
     3 | OnPluginStart() {
       | ^^^^^^^^^^^^^
 
-plugin.sp:4:2: [4] `decl` declares a variable without initializing it; declare it with its type, as in `int count;`  Modern::ProhibitOldDeclarations
+plugin.sp:4:2: [4] `decl` declares a variable without initializing it; declare it with its type, as in `int count;`  Modern::ProhibitOldDeclarations [fix]
     4 |     decl String:name[64];
       |     ^^^^^^^^^^^^^^^^^^^^^
 
 3 violations in 1 of 1 file (3 of severity 4).
+3 violations can be fixed with --fix.
 ```
 
 **Fixed:**
@@ -1267,6 +1307,13 @@ public void OnPluginStart() {
 **Details:** reports old-style variable declarations (`new` and `decl`), and functions, forwards and
 natives declared without a return type. With `#pragma newdecls required` the compiler rejects all of
 these; see [`Modern::RequireNewDecls`](#modernrequirenewdecls).
+
+**Auto-fix:** safe. A `new` or `decl` declaration whose variables all have the same type becomes a
+typed declaration (`new Float:speed;` becomes `float speed;`, `decl String:name[64];` becomes `char
+name[64];`), also for `static`, `const` and `for (new i ...)`. A function that is not public,
+returns no value anywhere and is only called as a statement of its own gets `void`. Declarations of
+variables of different types, a `const` variable that is not an array, and public functions,
+forwards and natives get no fix.
 
 **Message:** the summary for an old-style
 declaration; ``` `decl` declares a variable without initializing it; declare it with its type, as in `int count;` ```
@@ -1291,11 +1338,12 @@ void SetSpeed(client, Float:speed) {
 
 ```
 $ pawncritic --single-policy ProhibitOldTypeTags plugin.sp
-plugin.sp:1:23: [4] old-style tag `Float:`; use the type `float`  Modern::ProhibitOldTypeTags
+plugin.sp:1:23: [4] old-style tag `Float:`; use the type `float`  Modern::ProhibitOldTypeTags [fix]
     1 | void SetSpeed(client, Float:speed) {
       |                       ^^^^^^
 
 1 violation in 1 of 1 file (1 of severity 4).
+1 violation can be fixed with --fix.
 ```
 
 **Fixed:**
@@ -1308,6 +1356,12 @@ void SetSpeed(int client, float speed) {
 
 **Details:** reports an old-style type tag in a declaration. Tag casts such as `Float:value` are
 left to [`Modern::ProhibitTagCasts`](#modernprohibittagcasts).
+
+**Auto-fix:** safe, for the tags in the signature of a function, forward or native:
+`Action:OnTimer(Handle:timer)` becomes `Action OnTimer(Handle timer)`, `const String:name[]` becomes
+`const char[] name`, `&Float:out` becomes `float &out`. Tags in variable declarations are left to
+the fix of `Modern::ProhibitOldDeclarations`; tag groups, `String:` as a return type and functions
+with a syntax error get no fix.
 
 **Message:** ``` old-style tag `<tag>:`; use the type `<type>` ```. `<type>` is `float` for `Float`,
 `char` for `String`, `int` for `_`, and the tag's own name otherwise. **Hint:** none.
@@ -1329,12 +1383,13 @@ void MoveToTeam(int client, TFTeam team) {
 
 ```
 $ pawncritic --single-policy ProhibitTagCasts plugin.sp
-plugin.sp:2:27: [4] old-style tag cast `_:`; use `view_as<int>(...)`  Modern::ProhibitTagCasts
+plugin.sp:2:27: [4] old-style tag cast `_:`; use `view_as<int>(...)`  Modern::ProhibitTagCasts [fix]
     2 |     ChangeClientTeam(client, _:team);
       |                              ^^^^^^
       = hint: view_as<int>(team)
 
 1 violation in 1 of 1 file (1 of severity 4).
+1 violation can be fixed with --fix.
 ```
 
 **Fixed:**
@@ -1346,6 +1401,9 @@ void MoveToTeam(int client, TFTeam team) {
 ```
 
 **Details:** reports every tag cast.
+
+**Auto-fix:** safe. The cast becomes `view_as<<type>>(<value>)`, the text of the hint. `String:`
+casts, tag groups such as `{Float,_}:` and casts with a syntax error get no fix.
 
 **Message:** ``` old-style tag cast `<tag>:`; use `view_as<<type>>(...)` ```. `<type>` is `float`
 for `Float`, `int` for `_`, and the tag's own name otherwise. **Hint:** `view_as<<type>>(<value>)`,
@@ -1372,12 +1430,13 @@ public void OnPluginStart() {
 
 ```
 $ pawncritic --single-policy RequireNewDecls plugin.sp
-plugin.sp:1:1: [4] the file lacks `#pragma newdecls required`  Modern::RequireNewDecls
+plugin.sp:1:1: [4] the file lacks `#pragma newdecls required`  Modern::RequireNewDecls [unsafe fix]
     1 | #pragma semicolon 1
       | ^
       = hint: add `#pragma newdecls required` after the includes
 
 1 violation in 1 of 1 file (1 of severity 4).
+1 violation can be fixed with --fix --unsafe-fixes.
 ```
 
 **Fixed:** the pragma comes after the includes, so that it does not apply to include files that
@@ -1398,6 +1457,12 @@ public void OnPluginStart() {
 **Details:** reports a file without a `#pragma newdecls required` directive, at line 1. Include
 files are checked only with `check_includes`, since a pragma in an include file also applies to the
 files that include it.
+
+**Auto-fix:** unsafe, because the plugin stops compiling while it still has old declarations. The
+fix inserts `#pragma newdecls required` on a line of its own after the last `#include` at the top of
+the file (after the `#endif` when that include is conditional), or, without includes, after the
+pragmas at the top, and otherwise before the first line of code. A file that sets `#pragma newdecls`
+to another value gets no fix, and neither does a file where that place lies inside a block comment.
 
 **Message:** the summary. **Hint:** `` add `#pragma newdecls required` after the includes ``.
 
@@ -1428,12 +1493,13 @@ public void OnPluginStart() {
 
 ```
 $ pawncritic --single-policy RequireSemicolons plugin.sp
-plugin.sp:1:1: [4] the file lacks `#pragma semicolon 1`  Modern::RequireSemicolons
+plugin.sp:1:1: [4] the file lacks `#pragma semicolon 1`  Modern::RequireSemicolons [unsafe fix]
     1 | #pragma newdecls required
       | ^
       = hint: add `#pragma semicolon 1` at the top
 
 1 violation in 1 of 1 file (1 of severity 4).
+1 violation can be fixed with --fix --unsafe-fixes.
 ```
 
 **Fixed:**
@@ -1451,6 +1517,12 @@ public void OnPluginStart() {
 
 **Details:** reports a file without a `#pragma semicolon 1` directive, at line 1. Include files are
 checked only with `check_includes`.
+
+**Auto-fix:** unsafe, because the plugin stops compiling where a statement lacks its semicolon. The
+fix inserts `#pragma semicolon 1` on a line of its own before the first line of code, below the
+comments the file starts with. A file that already has another `#pragma semicolon` gets no fix, and
+neither does a file where that place lies inside a block comment, because a comment from an earlier
+line runs into the first line of code.
 
 **Message:** the summary. **Hint:** `` add `#pragma semicolon 1` at the top ``.
 
@@ -2215,12 +2287,13 @@ public void OnClientSayCommand_Post(int client, const char[] command, const char
 
 ```
 $ pawncritic --single-policy ProhibitNonLiteralFormat plugin.sp
-plugin.sp:2:17: [4] the format of PrintToChatAll() is `message`, not fixed text  Security::ProhibitNonLiteralFormat
+plugin.sp:2:17: [4] the format of PrintToChatAll() is `message`, not fixed text  Security::ProhibitNonLiteralFormat [unsafe fix]
     2 |     PrintToChatAll(message);
       |                    ^^^^^^^
       = hint: pass it as an argument: "%s", message
 
 1 violation in 1 of 1 file (1 of severity 4).
+1 violation can be fixed with --fix --unsafe-fixes.
 ```
 
 **Fixed:** the message is an argument:
@@ -2235,6 +2308,9 @@ public void OnClientSayCommand_Post(int client, const char[] command, const char
 is not fixed text. Fixed text is a string literal, a name of capital letters, digits and `_` (most
 likely a macro of a string), or a `...` concatenation of those. A format followed by arguments is
 not reported.
+
+**Auto-fix:** unsafe. The fix inserts `"%s", ` before the format argument, so the text is printed as
+it is; a `%` that was meant as a specifier then shows literally.
 
 **Message:** ``the format of <function>() is `<text>`, not fixed text``. **Hint:**
 `pass it as an argument: "%s", <text>`.

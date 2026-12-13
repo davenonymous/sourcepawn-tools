@@ -17,6 +17,7 @@ use tree_sitter::StreamingIterator;
 use crate::analyzed::AnalyzedFile;
 use crate::builtin;
 use crate::check::Report;
+use crate::fix::{Edit, Fix, FixKinds};
 use crate::lua::sandbox::{Deadline, TIME_LIMIT_MESSAGE};
 use crate::policy::with_article;
 
@@ -36,6 +37,9 @@ pub struct LuaContext {
     pub file: Rc<AnalyzedFile>,
     pub policy: String,
     pub options: Table,
+    /// The kinds of fixes the policy declares; a fix of another kind is an
+    /// error.
+    pub fixes: Option<FixKinds>,
     pub sink: Rc<RefCell<Vec<Report>>>,
 }
 
@@ -533,6 +537,90 @@ impl LuaContext {
         Ok(Span::new(start, end))
     }
 
+    /// The fix in `extra.fix` of a violation at `span`: a string that
+    /// replaces the violation's range, or a table with a list of
+    /// `{ target, text }` edits and an optional `unsafe` flag, whose
+    /// default the policy's declaration gives.
+    fn fix(&self, extra: &Table, span: Span) -> mlua::Result<Option<Fix>> {
+        let (edits, declared_unsafe) = match extra.get::<Value>("fix")? {
+            Value::Nil => return Ok(None),
+            Value::String(text) => (vec![Edit { span, text: edit_text(&text)? }], None),
+            Value::Table(fix) => {
+                reject_unknown_keys(&fix, FIX_KEYS, "`fix`")?;
+                (self.edits(&fix)?, declared_unsafe(&fix)?)
+            }
+            other => {
+                return Err(mlua::Error::runtime(format!(
+                    "ctx:report needs `fix` to be a string or a table, got {}",
+                    with_article(other.type_name())
+                )));
+            }
+        };
+        let Some(kinds) = self.fixes else {
+            return Err(mlua::Error::runtime("ctx:report got a fix, but the policy declares no `fixes`"));
+        };
+        let is_unsafe = declared_unsafe.unwrap_or(kinds.default_unsafe());
+        if !kinds.allows(is_unsafe) {
+            let kind = if is_unsafe { "an unsafe" } else { "a safe" };
+            return Err(mlua::Error::runtime(format!(
+                "ctx:report got {kind} fix, but the policy declares `fixes = \"{}\"`",
+                kinds.name()
+            )));
+        }
+        let total: usize = edits.iter().map(|edit| edit.text.len()).sum();
+        if total > MAX_FIX_TEXT {
+            return Err(mlua::Error::runtime(format!(
+                "ctx:report got a fix with {total} bytes of new text, more than {MAX_FIX_TEXT}"
+            )));
+        }
+        Fix::new(edits, is_unsafe).map(Some).map_err(|message| mlua::Error::runtime(format!("ctx:report: {message}")))
+    }
+
+    /// The `edits` of a fix table: a list of `{ target, text }` pairs, the
+    /// target as `ctx:report` takes it. Errors about one edit name its index.
+    fn edits(&self, fix: &Table) -> mlua::Result<Vec<Edit>> {
+        let list = match fix.get::<Value>("edits")? {
+            Value::Table(list) => list,
+            other => {
+                return Err(mlua::Error::runtime(format!(
+                    "ctx:report needs `fix.edits` to be a list of edits, got {}",
+                    with_article(other.type_name())
+                )));
+            }
+        };
+        let count = sequence_length(&list)?;
+        if count > MAX_FIX_EDITS {
+            return Err(mlua::Error::runtime(format!("ctx:report got a fix with more than {MAX_FIX_EDITS} edits")));
+        }
+        (1..=count).map(|index| self.edit(&list.raw_get::<Value>(index)?, index)).collect()
+    }
+
+    /// Edit number `index` of a fix: a `{ target, text }` table.
+    fn edit(&self, item: &Value, index: usize) -> mlua::Result<Edit> {
+        let Value::Table(edit) = item else {
+            return Err(mlua::Error::runtime(format!(
+                "ctx:report needs edit {index} of the fix to be a `{{ target, text }}` table, got {}",
+                with_article(item.type_name())
+            )));
+        };
+        if let Some(key) = first_key_outside_sequence(edit, 2)? {
+            return Err(mlua::Error::runtime(format!(
+                "ctx:report needs edit {index} of the fix to be a `{{ target, text }}` table, got the key {key}"
+            )));
+        }
+        let span = self.target_span(&edit.get::<Value>(1)?).map_err(|error| in_edit(error, index))?;
+        let text = match edit.get::<Value>(2)? {
+            Value::String(text) => edit_text(&text).map_err(|error| in_edit(error, index))?,
+            other => {
+                return Err(mlua::Error::runtime(format!(
+                    "ctx:report needs the text of edit {index} of the fix to be a string, got {}",
+                    with_article(other.type_name())
+                )));
+            }
+        };
+        Ok(Edit { span, text })
+    }
+
     /// The byte of a position a policy reports: the line must be one of
     /// the file's lines (as `file:line()` knows them), a column past the end
     /// of its line means the end of the line.
@@ -564,13 +652,13 @@ impl UserData for LuaContext {
                     return Err(too_many_reports());
                 }
                 let span = this.target_span(&target)?;
-                let hint = match extra {
-                    Some(extra) => extra.get::<Option<mlua::LuaString>>("hint")?,
-                    None => None,
+                let (hint, fix) = match &extra {
+                    Some(extra) => (extra.get::<Option<mlua::LuaString>>("hint")?, this.fix(extra, span)?),
+                    None => (None, None),
                 };
                 let message = message.map(|text| report_text(&text, "message")).transpose()?;
                 let hint = hint.map(|text| report_text(&text, "hint")).transpose()?;
-                this.sink.borrow_mut().push(Report { span, message, hint });
+                this.sink.borrow_mut().push(Report { span, message, hint, fix });
                 Ok(())
             },
         );
@@ -603,6 +691,109 @@ fn report_text(text: &mlua::LuaString, what: &str) -> mlua::Result<String> {
     }
     let decoded = String::from_utf8_lossy(&bytes);
     Ok(decoded.chars().map(|character| if character.is_control() { ' ' } else { character }).collect())
+}
+
+/// The keys of a fix table.
+const FIX_KEYS: &[&str] = &["edits", "unsafe"];
+
+/// A key of a Lua table as an error message shows it: a string or number
+/// in backquotes, another type by its name.
+fn key_display(key: &Value) -> String {
+    match key {
+        Value::String(text) => format!("`{}`", text.to_string_lossy()),
+        Value::Integer(number) => format!("`{number}`"),
+        Value::Number(number) => format!("`{number}`"),
+        other => with_article(other.type_name()),
+    }
+}
+
+/// Fails on a key of `table` that is not one of `known`; `what` names the
+/// table in the message.
+fn reject_unknown_keys(table: &Table, known: &[&str], what: &str) -> mlua::Result<()> {
+    for pair in table.pairs::<Value, Value>() {
+        let (key, _) = pair?;
+        let is_known = matches!(&key, Value::String(name) if known.iter().any(|candidate| name.as_bytes() == candidate.as_bytes()));
+        if !is_known {
+            return Err(mlua::Error::runtime(format!(
+                "ctx:report got the unknown key {} in {what}; known keys are {}",
+                key_display(&key),
+                known.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The first key of `table` that is not an integer from 1 to `length`,
+/// as an error message shows it, or `None`.
+fn first_key_outside_sequence(table: &Table, length: usize) -> mlua::Result<Option<String>> {
+    for pair in table.pairs::<Value, Value>() {
+        let (key, _) = pair?;
+        let is_index = matches!(key, Value::Integer(index) if (1..=length as i64).contains(&index));
+        if !is_index {
+            return Ok(Some(key_display(&key)));
+        }
+    }
+    Ok(None)
+}
+
+/// The length of `fix.edits`, which must be a sequence: its keys are the
+/// integers from 1 up to its length, without a hole.
+fn sequence_length(list: &Table) -> mlua::Result<usize> {
+    let length = list.raw_len();
+    if let Some(key) = first_key_outside_sequence(list, length)? {
+        return Err(mlua::Error::runtime(format!("ctx:report needs `fix.edits` to be a list, got the key {key}")));
+    }
+    let hole = (1..=length).find(|&index| list.raw_get::<Value>(index).is_ok_and(|value| value.is_nil()));
+    if let Some(index) = hole {
+        return Err(mlua::Error::runtime(format!("ctx:report needs `fix.edits` to be a list, got a hole at {index}")));
+    }
+    Ok(length)
+}
+
+/// The `unsafe` flag of a fix table: a boolean, or `nil` for the default.
+fn declared_unsafe(fix: &Table) -> mlua::Result<Option<bool>> {
+    match fix.get::<Value>("unsafe")? {
+        Value::Nil => Ok(None),
+        Value::Boolean(flag) => Ok(Some(flag)),
+        other => Err(mlua::Error::runtime(format!(
+            "ctx:report needs `fix.unsafe` to be a boolean, got {}",
+            with_article(other.type_name())
+        ))),
+    }
+}
+
+/// An error about the target or text of edit number `index` of a fix,
+/// with the index added. Errors of the Lua state itself, such as running
+/// out of memory, stay as they are.
+fn in_edit(error: mlua::Error, index: usize) -> mlua::Error {
+    match error {
+        mlua::Error::RuntimeError(message) => mlua::Error::runtime(format!("{message} (edit {index} of the fix)")),
+        conversion @ mlua::Error::FromLuaConversionError { .. } => {
+            mlua::Error::runtime(format!("{conversion} (edit {index} of the fix)"))
+        }
+        other => other,
+    }
+}
+
+/// The most bytes of new text one fix may bring, in all its edits.
+pub const MAX_FIX_TEXT: usize = 64 * 1024;
+
+/// The most edits one fix may have.
+pub const MAX_FIX_EDITS: usize = 1_000;
+
+/// The new text of an edit: code, so it must be valid UTF-8, and line
+/// breaks and tabs stay.
+fn edit_text(text: &mlua::LuaString) -> mlua::Result<String> {
+    let bytes = text.as_bytes();
+    if bytes.len() > MAX_FIX_TEXT {
+        return Err(mlua::Error::runtime(format!(
+            "ctx:report got a fix with {} bytes of new text, more than {MAX_FIX_TEXT}",
+            bytes.len()
+        )));
+    }
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| mlua::Error::runtime("ctx:report got a fix whose text is not valid UTF-8"))
 }
 
 /// Installs the `pawn` helper library in `lua`.

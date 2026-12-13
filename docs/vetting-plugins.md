@@ -95,12 +95,13 @@ downloads/freevip/scripting/freevip.sp:31:24: [5] ClientCommand() runs `bind` on
    31 |     ClientCommand(client, "bind F8 \"say I got free VIP\"");
       |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-downloads/freevip/scripting/freevip.sp:35:16: [5] the text is written as character codes  Malicious::ProhibitObfuscatedStrings
+downloads/freevip/scripting/freevip.sp:35:16: [5] the text is written as character codes  Malicious::ProhibitObfuscatedStrings [unsafe fix]
    35 |     char name[] = { 114, 99, 111, 110, 95, 112, 97, 115, 115, 119, 111, 114, 100 };
       |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
       = hint: write it as a string: "rcon_password"
 
 3 violations in 1 of 1 file (3 of severity 5).
+1 violation can be fixed with --fix --unsafe-fixes.
 ```
 
 Three violations, each one a reason not to install the plugin:
@@ -160,10 +161,11 @@ downloads/sneaky/scripting/freevip.sp:29:21: [5] a hard-coded SteamID in a funct
       = hint: grant admin rights in the server's admin configuration
 
 downloads/sneaky/scripting/freevip.sp:32:24: [5] ClientCommand() runs `bind` on the player's game  Malicious::ProhibitClientSlowhack
-downloads/sneaky/scripting/freevip.sp:36:16: [5] the text is written as character codes  Malicious::ProhibitObfuscatedStrings
+downloads/sneaky/scripting/freevip.sp:36:16: [5] the text is written as character codes  Malicious::ProhibitObfuscatedStrings [unsafe fix]
       = hint: write it as a string: "rcon_password"
 
 4 violations in 2 of 2 files (4 of severity 5).
+1 violation can be fixed with --fix --unsafe-fixes.
 ```
 
 An annotation, a configuration file or a hidden directory in a downloaded plugin does not prove bad

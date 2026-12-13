@@ -1,0 +1,13 @@
+// policy: Malicious::ProhibitObfuscatedStrings
+// expect: 7 8 9 10
+// A `;` right after a numeric escape belongs to the escape, so an escape
+// of `;` after one that stays is kept; the fix keeps the value of the
+// literal.
+#pragma semicolon 1
+char g_hex[] = "\x01\x3brcon";
+char g_decimal[] = "\1\59rcon";
+char g_own[] = "\x01;;rcon";
+char g_short[] = "\x4grcon";
+public void OnPluginStart() {
+	g_hex[0] = g_decimal[0] + g_own[0] + g_short[0];
+}

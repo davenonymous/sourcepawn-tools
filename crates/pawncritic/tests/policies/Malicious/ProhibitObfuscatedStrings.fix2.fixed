@@ -1,0 +1,21 @@
+// policy: Malicious::ProhibitObfuscatedStrings
+// fix: unsafe
+// expect: 10 11 12 13 15 16 17 18
+// Arrays become string literals unless they have comments, a size that is
+// no number, or too small a size for the text and its terminator. The
+// arrays spcomp 1.12 rejects are inside `#if 0`.
+#pragma semicolon 1
+#define SIZE 12
+#if 0
+char g_terminated[] = "sv_cheats 1";
+char g_unterminated[] = "rcon_pass";
+char g_commented[] = { 114, 99, 111, 110, /* x */ 95, 112, 97, 115, 115, 0 };
+char g_small[9] = { 114, 99, 111, 110, 95, 112, 97, 115, 115 };
+#endif
+char g_sized[48] = "\"\\ abcdefgh";
+char g_macro[SIZE * 4] = { 114, 99, 111, 110, 95, 112, 97, 115, 115, 0 };
+char g_escaped[] = "rcon_password";
+new String:g_old[40] = "rcon_pas";
+public void OnPluginStart() {
+	g_sized[0] = g_macro[0] + g_escaped[0] + g_old[0];
+}

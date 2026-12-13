@@ -1,7 +1,7 @@
 // Copyright 2026 davenonymous
 
 //! What pawncritic knows about a policy before it runs it: its name,
-//! severity, themes, documentation and options.
+//! severity, themes, documentation, options and the fixes it offers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 use pawn_core::FileKind;
 use regex::Regex;
 
+use crate::fix::FixKinds;
 use crate::severity::Severity;
 
 /// Where a policy comes from.
@@ -199,6 +200,9 @@ pub struct PolicyInfo {
     pub description: String,
     pub applies_to: BTreeSet<FileKindName>,
     pub options: Vec<OptionSpec>,
+    /// The kinds of fixes the policy attaches to its violations; `None`
+    /// for a policy without fixes.
+    pub fixes: Option<FixKinds>,
     pub origin: PolicyOrigin,
 }
 
@@ -329,6 +333,7 @@ mod tests {
                 default: OptionValue::Integer(3),
                 description: String::new(),
             }],
+            fixes: None,
             origin: PolicyOrigin::Native,
         };
         let good = BTreeMap::from([("max".to_string(), toml::Value::Integer(5))]);

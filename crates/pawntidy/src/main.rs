@@ -2,21 +2,20 @@
 
 //! The `pawntidy` command.
 
-use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anstyle::{AnsiColor, Style as TextStyle};
 use clap::{Parser, ValueEnum};
 use pawn_core::ParsedFile;
+use pawn_core::cli::changes::{self, ChangedFile};
 use pawn_core::cli::{
     ColorWhen, ConfigCache, ConfigChoice, Configured, Input, InputSource, default_threads, parse_jobs, write_stdout,
 };
 use pawn_core::discover::DiscoverOptions;
-use pawn_core::terminal::{printable, printable_lines};
-use pawntidy::{Formatted, Style};
+use pawn_core::terminal::printable;
+use pawntidy::{KeptRegion, Style};
 use serde_json::json;
 
 const EXIT_CHANGES: u8 = 1;
@@ -95,26 +94,49 @@ type Job = (Input, Arc<Style>);
 /// What became of one file.
 struct Outcome {
     path: PathBuf,
-    original: String,
-    result: Result<Formatted, String>,
+    result: Result<FormattedFile, Unformatted>,
     /// Why --write could not write the formatted text.
     write_error: Option<String>,
 }
 
+/// A formatted file: its text as read and as formatted, and the lines
+/// kept as they are.
+struct FormattedFile {
+    file: ChangedFile,
+    kept: Vec<KeptRegion>,
+}
+
+/// A file that could not be read or formatted.
+struct Unformatted {
+    error: String,
+    /// The text as read; `None` when the file could not be read.
+    original: Option<String>,
+}
+
 impl Outcome {
-    fn formatted(&self) -> Option<&Formatted> {
+    fn formatted(&self) -> Option<&FormattedFile> {
         self.result.as_ref().ok()
     }
 
     /// Why the file could not be formatted or written.
     fn error(&self) -> Option<&str> {
-        self.result.as_ref().err().or(self.write_error.as_ref()).map(String::as_str)
+        let unformatted = self.result.as_ref().err().map(|unformatted| unformatted.error.as_str());
+        unformatted.or(self.write_error.as_deref())
     }
 
     /// Whether formatting changes the file and nothing failed: the file
     /// would change, or with --write, was rewritten.
     fn changes(&self) -> bool {
-        self.error().is_none() && self.formatted().is_some_and(Formatted::is_changed)
+        self.error().is_none() && self.formatted().is_some_and(|formatted| formatted.file.is_changed())
+    }
+
+    /// What printing the result writes: the formatted text, or the text as
+    /// read when it could not be formatted.
+    fn printed_text(&self) -> Option<&str> {
+        match &self.result {
+            Ok(formatted) => Some(&formatted.file.changed),
+            Err(unformatted) => unformatted.original.as_deref(),
+        }
     }
 }
 
@@ -159,7 +181,7 @@ fn run(arguments: &Arguments) -> Result<u8, String> {
 
     for outcome in &outcomes {
         match &outcome.result {
-            Err(message) => report_error(message),
+            Err(unformatted) => report_error(&unformatted.error),
             Ok(formatted) => {
                 for region in &formatted.kept {
                     let (first, last) = (region.first_line, region.last_line);
@@ -175,10 +197,8 @@ fn run(arguments: &Arguments) -> Result<u8, String> {
     }
 
     if prints_result {
-        if let Some(formatted) = outcomes.first().and_then(Outcome::formatted) {
-            write_stdout(&formatted.text, false)?;
-        } else if let Some(outcome) = outcomes.first() {
-            write_stdout(&outcome.original, false)?;
+        if let Some(text) = outcomes.first().and_then(Outcome::printed_text) {
+            write_stdout(text, false)?;
         }
         return Ok(if outcomes.iter().any(|outcome| outcome.error().is_some()) { EXIT_ERROR } else { 0 });
     }
@@ -191,14 +211,8 @@ fn run(arguments: &Arguments) -> Result<u8, String> {
     if arguments.format == OutputFormat::Json {
         write_stdout(&json_report(&outcomes, arguments.diff), false)?;
     } else if arguments.diff {
-        let color = arguments.color.is_enabled();
-        let raw: String = changed.iter().map(|outcome| unified_diff(outcome)).collect();
-        // Written to a file or a pipe, the diff stays a patch of the exact
-        // bytes; shown to a person, a control character in it must not
-        // command the terminal.
-        let is_shown = color || std::io::stdout().is_terminal();
-        let text = if is_shown { printable_lines(&raw) } else { raw };
-        if color { write_stdout(&colored_diff(&text), true)? } else { write_stdout(&text, false)? }
+        let files = changed.iter().filter_map(|outcome| outcome.formatted()).map(|formatted| &formatted.file);
+        changes::print_diffs(files, arguments.color.is_enabled())?;
     } else if arguments.check {
         let mut text = String::new();
         for outcome in &changed {
@@ -244,12 +258,19 @@ fn format_one(input: &Input, style: &Style) -> Outcome {
     let source = match input.load() {
         Ok(source) => source,
         Err(error) => {
-            return Outcome { path, original: String::new(), result: Err(error.to_string()), write_error: None };
+            let unformatted = Unformatted { error: error.to_string(), original: None };
+            return Outcome { path, result: Err(unformatted), write_error: None };
         }
     };
     let original = source.text_as_read();
-    let result = pawntidy::format_parsed(&ParsedFile::parse(source), style).map_err(|error| error.to_string());
-    Outcome { path, original, result, write_error: None }
+    let result = match pawntidy::format_parsed(&ParsedFile::parse(source), style) {
+        Ok(formatted) => {
+            let file = ChangedFile { path: path.clone(), original, changed: formatted.text };
+            Ok(FormattedFile { file, kept: formatted.kept })
+        }
+        Err(error) => Err(Unformatted { error: error.to_string(), original: Some(original) }),
+    };
+    Outcome { path, result, write_error: None }
 }
 
 fn format_all(jobs: Vec<Job>, threads: usize) -> Vec<Outcome> {
@@ -278,14 +299,12 @@ fn format_all(jobs: Vec<Job>, threads: usize) -> Vec<Outcome> {
         .collect()
 }
 
-/// Rewrites the file of `outcome` if it changes, through a temporary file
-/// next to it, so the file is either the old or the new version, never
-/// half written. A file that cannot be written comes back with its
-/// `write_error`.
+/// Rewrites the file of `outcome` if it changes (see
+/// [`ChangedFile::write`]). A file that cannot be written comes back with
+/// its `write_error`.
 fn write_changed(outcome: Outcome, quiet: bool) -> Outcome {
     let Some(formatted) = outcome.formatted().filter(|_| outcome.changes()) else { return outcome };
-    if let Err(message) = replace_file(&outcome.path, &formatted.text) {
-        let error = format!("{}: cannot write: {message}", outcome.path.display());
+    if let Err(error) = formatted.file.write() {
         report_error(&error);
         return Outcome { write_error: Some(error), ..outcome };
     }
@@ -293,54 +312,6 @@ fn write_changed(outcome: Outcome, quiet: bool) -> Outcome {
         eprintln!("reformatted {}", printable(&outcome.path.display().to_string()));
     }
     outcome
-}
-
-/// Replaces the file at `path` with `text`. A symbolic link is written
-/// through: the temporary file is created next to the link's target and
-/// renamed onto the target, so the link stays a link.
-fn replace_file(path: &Path, text: &str) -> Result<(), String> {
-    let target = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
-    let directory = target.parent().ok_or("the file has no directory")?;
-    let permissions = std::fs::metadata(&target).map_err(|error| error.to_string())?.permissions();
-    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
-    temporary.write_all(text.as_bytes()).map_err(|error| error.to_string())?;
-    temporary.as_file().sync_all().map_err(|error| error.to_string())?;
-    std::fs::set_permissions(temporary.path(), permissions).map_err(|error| error.to_string())?;
-    temporary.persist(&target).map_err(|error| error.error.to_string())?;
-    Ok(())
-}
-
-fn unified_diff(outcome: &Outcome) -> String {
-    let Some(formatted) = outcome.formatted() else { return String::new() };
-    let name = outcome.path.display().to_string();
-    let (old_name, new_name) =
-        if outcome.path.is_absolute() { (name.clone(), name) } else { (format!("a/{name}"), format!("b/{name}")) };
-    let diff = similar::TextDiff::from_lines(&outcome.original, &formatted.text);
-    diff.unified_diff().context_radius(3).header(&old_name, &new_name).to_string()
-}
-
-/// A unified diff with its headers, hunks, additions and removals colored.
-fn colored_diff(text: &str) -> String {
-    let paint = |style: TextStyle, line: &str| format!("{style}{line}{style:#}");
-    let mut colored = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let style = if line.starts_with("+++") || line.starts_with("---") {
-            TextStyle::new().bold()
-        } else if line.starts_with('+') {
-            TextStyle::new().fg_color(Some(AnsiColor::Green.into()))
-        } else if line.starts_with('-') {
-            TextStyle::new().fg_color(Some(AnsiColor::Red.into()))
-        } else if line.starts_with("@@") {
-            TextStyle::new().fg_color(Some(AnsiColor::Cyan.into()))
-        } else {
-            colored.push_str(line);
-            continue;
-        };
-        let (content, ending) = line.strip_suffix('\n').map_or((line, ""), |content| (content, "\n"));
-        colored.push_str(&paint(style, content));
-        colored.push_str(ending);
-    }
-    colored
 }
 
 fn json_report(outcomes: &[Outcome], with_diff: bool) -> String {
@@ -363,8 +334,8 @@ fn json_report(outcomes: &[Outcome], with_diff: bool) -> String {
                 "kept": kept,
                 "error": outcome.error(),
             });
-            if with_diff && outcome.changes() {
-                entry["diff"] = json!(unified_diff(outcome));
+            if let Some(formatted) = outcome.formatted().filter(|_| with_diff && outcome.changes()) {
+                entry["diff"] = json!(formatted.file.diff());
             }
             entry
         })

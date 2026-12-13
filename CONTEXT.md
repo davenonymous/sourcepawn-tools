@@ -67,8 +67,24 @@ One place where a file breaks a policy, with the policy's severity, a message an
 _Avoid_: finding, issue, warning (that is a diagnostic level)
 
 **Hint**:
-The optional suggestion of a violation for fixing it, such as the replacement code.
-_Avoid_: fix, suggestion, note
+The optional text of a violation that suggests how to resolve it, such as the replacement code; the
+reader acts on it, pawncritic never applies it.
+_Avoid_: fix (that is what `--fix` applies), suggestion, note
+
+**Fix**:
+The edits a policy attaches to a violation to remove it, which `pawncritic --fix` applies; safe
+unless it is an unsafe fix.
+_Avoid_: autofix, correction, quick fix, hint
+
+**Edit**:
+One part of a fix: a byte range of the file and the text that replaces it; an empty range inserts
+the text.
+_Avoid_: change, patch, replacement (alone)
+
+**Unsafe fix**:
+A fix that changes what the code does, which `--fix` applies only with `--unsafe-fixes` or
+`unsafe_fixes = true` in the policy section; a safe fix keeps what the code does.
+_Avoid_: risky fix, dangerous fix
 
 **Snippet**:
 The line of code the `human` format shows under a violation, with carets under its range.
@@ -137,7 +153,7 @@ _Avoid_: pragma, suppression comment; annotation alone for GitHub's, which is a 
 
 **Policy section**:
 The table `[policies."NAME"]` of a pawncritic configuration file, which sets `enabled`, `severity`,
-`add_themes` and the options of one policy.
+`add_themes`, `unsafe_fixes` and the options of one policy.
 _Avoid_: policy block, policy config
 
 **Profile**:
@@ -147,7 +163,8 @@ _Avoid_: ruleset, policy set
 
 **Fixture**:
 A test file of the repository: a SourcePawn file with a header naming a policy and the lines it must
-report, or a pawntidy input with its expected output.
+report (with a `.fixed` file of the text after fixing, for a policy with fixes), or a pawntidy input
+with its expected output.
 _Avoid_: test case, sample
 
 **Buffer template**:
@@ -170,8 +187,9 @@ not part of it.
 _Avoid_: settings, preset
 
 **Mode**:
-What a pawntidy run does with the formatted files: print (without an option), write (`--write`),
-check (`--check`) or diff (`--diff`).
+What a run does with the files it changes. pawntidy: print (without an option), write (`--write`),
+check (`--check`) or diff (`--diff`). pawncritic: report (without `--fix`), write (`--fix`), diff
+(`--fix --diff`) or print (`--fix -`); in the last two, the report goes to standard error.
 _Avoid_: action, command
 
 **Indentation**:
@@ -219,7 +237,7 @@ _Avoid_: validation, self-check
 
 **SourcePawn Lint**:
 The composite GitHub Action of this repository, defined in `action.yml`, that runs pawncritic and,
-on request, `pawntidy --check` in a workflow. Short form: the action.
+on request, `pawntidy --check` and `pawncritic --fix --diff` in a workflow. Short form: the action.
 _Avoid_: lint action, workflow (a workflow uses the action)
 
 **GitHub annotation**:

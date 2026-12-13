@@ -1,7 +1,8 @@
 // Copyright 2026 davenonymous
 
 //! Loading the policies, choosing those that run, and running them on
-//! files, in parallel and isolated from each other.
+//! files, in parallel and isolated from each other; with `--fix`, each
+//! file is handed to [`fix::fix_file`] with a check of its profile.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -11,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use pawn_core::cli::changes::ChangedFile;
 use pawn_core::cli::{Configured, Input, panic_message};
 use pawn_core::{ParsedFile, Position, SourceFile, Span};
 use regex::Regex;
@@ -20,6 +22,7 @@ use crate::annotations::Suppressions;
 use crate::builtin;
 use crate::check::{CheckOutcome, Failure, FailureKind, Implementation, Instance};
 use crate::config::Config;
+use crate::fix::{self, CheckScope, FileCheck, Fixing, ViolationFix};
 use crate::lua::sandbox::Limits;
 use crate::lua::{self, PolicySource};
 use crate::native::{self, NativePolicy};
@@ -199,6 +202,8 @@ pub struct Selection {
     pub force: bool,
     pub policy_paths: Vec<PathBuf>,
     pub limits: Option<Limits>,
+    /// Whether the run applies fixes (`--fix`, `--unsafe-fixes`).
+    pub fixing: Fixing,
 }
 
 /// A policy chosen to run, with its effective severity, themes and options.
@@ -207,6 +212,17 @@ pub struct EnabledPolicy {
     pub info: Arc<PolicyInfo>,
     pub options: BTreeMap<String, OptionValue>,
     pub implementation: Implementation,
+    /// Whether `--fix` applies the policy's unsafe fixes: `--unsafe-fixes`
+    /// or `unsafe_fixes = true` in its policy section.
+    pub allows_unsafe_fixes: bool,
+}
+
+impl EnabledPolicy {
+    /// Whether the policy can contribute a fix to a run that fixes: it
+    /// declares fixes, and declares safe ones or may apply its unsafe ones.
+    pub fn contributes_fixes(&self) -> bool {
+        self.info.fixes.is_some_and(|kinds| kinds.allows(false) || (kinds.allows(true) && self.allows_unsafe_fixes))
+    }
 }
 
 /// A policy with the severity and themes its policy section gives it, and
@@ -308,6 +324,12 @@ impl Profile {
         let mut effective = BTreeMap::new();
         for entry in catalog.entries() {
             let policy_config = config.policies.get(&entry.info.name);
+            let has_unsafe_fixes = entry.info.fixes.is_some_and(|kinds| kinds.allows(true));
+            if policy_config.is_some_and(|policy| policy.unsafe_fixes) && !has_unsafe_fixes {
+                let message =
+                    format!("sets `unsafe_fixes` for the policy {}, which has no unsafe fixes", entry.info.name);
+                problems.push(Problem { message: in_config(message) });
+            }
             let mut info = entry.info.clone();
             if let Some(policy_config) = policy_config {
                 info.severity = policy_config.severity.unwrap_or(info.severity);
@@ -335,7 +357,14 @@ impl Profile {
                 Ok(options) => {
                     if is_chosen {
                         let implementation = entry.implementation.clone();
-                        policies.push(EnabledPolicy { info: info.clone(), options: options.clone(), implementation });
+                        let allows_unsafe_fixes = selection.fixing.allows_every_unsafe_fix()
+                            || policy_config.is_some_and(|policy| policy.unsafe_fixes);
+                        policies.push(EnabledPolicy {
+                            info: info.clone(),
+                            options: options.clone(),
+                            implementation,
+                            allows_unsafe_fixes,
+                        });
                     }
                     effective.insert(info.name.clone(), EffectivePolicy { info, options });
                 }
@@ -348,7 +377,8 @@ impl Profile {
                 }
             }
         }
-        let profile = Profile { catalog, policies, effective, force: selection.force || config.force, limits };
+        let force = selection.force || config.force;
+        let profile = Profile { catalog, policies, effective, force, limits };
         (profile, problems)
     }
 }
@@ -374,6 +404,9 @@ pub struct Violation {
     pub span: Span,
     pub start: Position,
     pub end: Position,
+    /// The edits that remove the violation, if its policy knows them, and
+    /// what becomes of them in this run.
+    pub fix: Option<ViolationFix>,
 }
 
 /// A policy that could not finish checking a file.
@@ -400,6 +433,18 @@ pub struct FileReport {
     pub violations: Vec<Violation>,
     pub failures: Vec<PolicyFailure>,
     pub load_error: Option<String>,
+    /// The fixes applied to the file, when the run fixes and applied any;
+    /// `source` and the violations are then those of the fixed file.
+    pub applied_fixes: Option<AppliedFixes>,
+}
+
+/// What fixing did to a file.
+#[derive(Debug, Clone)]
+pub struct AppliedFixes {
+    /// How many fixes were applied, one per violation.
+    pub count: usize,
+    /// The file as it was read and as fixed.
+    pub file: ChangedFile,
 }
 
 /// A file to check and the profile to check it with: an index into the
@@ -509,6 +554,8 @@ impl HungPolicy {
 struct Shared {
     jobs: Vec<Job>,
     profiles: Vec<Arc<Profile>>,
+    /// Whether the files are fixed.
+    fixing: bool,
     queue: Mutex<VecDeque<usize>>,
     /// Policies that hung, skipped on every file after.
     hung: Mutex<HashMap<String, HungPolicy>>,
@@ -544,12 +591,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// skipped from then on, and the file is checked again by a new worker
 /// without it. A worker that crashes or is given up while it closes its
 /// policy states after the last job gives a closing error.
-pub(crate) fn run(jobs: Vec<Job>, profiles: &[Arc<Profile>], threads: usize) -> Checked {
+pub(crate) fn run(jobs: Vec<Job>, profiles: &[Arc<Profile>], fixing: Fixing, threads: usize) -> Checked {
     let job_count = jobs.len();
     let longest_grace = profiles.iter().map(|profile| profile.limits.hang_grace).max().unwrap_or_default();
     let shared = Arc::new(Shared {
         jobs,
         profiles: profiles.to_vec(),
+        fixing: fixing.is_on(),
         queue: Mutex::new((0..job_count).collect()),
         hung: Mutex::new(HashMap::new()),
         closing_allowance: longest_grace * CLOSING_GRACES,
@@ -661,6 +709,7 @@ fn internal_error_report(job: &Job, message: &str) -> FileReport {
             "{}: internal error in pawncritic: {message}; please report it with the file",
             job.input.path.display()
         )),
+        applied_fixes: None,
     }
 }
 
@@ -676,10 +725,12 @@ impl<'run> Checker<'run> {
         Checker { shared, handle, instances: HashMap::new() }
     }
 
-    /// Checks the file of job `job_index` with every policy of its profile;
-    /// `None` when the watchdog gave up on this worker meanwhile.
+    /// Checks the file of job `job_index` with every policy of its profile,
+    /// or when the run fixes, fixes it; `None` when the watchdog gave up on
+    /// this worker meanwhile.
     fn check(&mut self, job_index: usize) -> Option<FileReport> {
-        let job = &self.shared.jobs[job_index];
+        let shared = self.shared;
+        let job = &shared.jobs[job_index];
         let source = match job.input.load() {
             Ok(source) => source,
             Err(error) => {
@@ -689,16 +740,56 @@ impl<'run> Checker<'run> {
                     violations: Vec::new(),
                     failures: Vec::new(),
                     load_error: Some(error.to_string()),
+                    applied_fixes: None,
                 });
             }
         };
         let file = Rc::new(AnalyzedFile::new(ParsedFile::parse(source)));
+        if !shared.fixing {
+            let checked = self.check_file(job_index, &file, CheckScope::AllPolicies)?;
+            return Some(FileReport {
+                path: job.input.path.clone(),
+                source: Some(file.parsed.source.clone()),
+                violations: checked.violations,
+                failures: checked.failures,
+                load_error: None,
+                applied_fixes: None,
+            });
+        }
+        let original = file.parsed.source.clone();
+        let outcome = fix::fix_file(file, |file, scope| self.check_file(job_index, file, scope))?;
+        let applied_fixes = (outcome.applied > 0).then(|| AppliedFixes {
+            count: outcome.applied,
+            file: ChangedFile {
+                path: job.input.path.clone(),
+                original: original.text_as_read(),
+                changed: outcome.file.parsed.source.text_as_read(),
+            },
+        });
+        Some(FileReport {
+            path: job.input.path.clone(),
+            source: Some(outcome.file.parsed.source.clone()),
+            violations: outcome.violations,
+            failures: outcome.failures,
+            load_error: None,
+            applied_fixes,
+        })
+    }
+
+    /// The violations and policy failures of `file` with the policies of
+    /// `scope` of the profile of job `job_index`; `None` when the watchdog
+    /// gave up on this worker meanwhile.
+    fn check_file(&mut self, job_index: usize, file: &Rc<AnalyzedFile>, scope: CheckScope) -> Option<FileCheck> {
+        let job = &self.shared.jobs[job_index];
         let profile = &self.shared.profiles[job.profile];
-        let suppressions = if profile.force { Suppressions::default() } else { Suppressions::of(&file) };
+        let suppressions = if profile.force { Suppressions::default() } else { Suppressions::of(file) };
         let mut violations = Vec::new();
         let mut failures = Vec::new();
         for (index, policy) in profile.policies.iter().enumerate() {
             if !policy.info.applies_to(file.parsed.source.kind()) {
+                continue;
+            }
+            if scope == CheckScope::FixingPolicies && !policy.contributes_fixes() {
                 continue;
             }
             if let Some(hung) = lock(&self.shared.hung).get(&policy.info.name) {
@@ -707,7 +798,7 @@ impl<'run> Checker<'run> {
             }
             let task = Task::Checking { job: job_index, policy: policy.info.name.clone() };
             self.handle.begin(task, profile.limits.watchdog_allowance());
-            let outcome = self.run_policy(job.profile, index, policy, &file);
+            let outcome = self.run_policy(job.profile, index, policy, file);
             if !self.handle.finish() {
                 return None;
             }
@@ -727,18 +818,13 @@ impl<'run> Checker<'run> {
                     span: report.span,
                     start,
                     end,
+                    fix: report.fix.map(|fix| ViolationFix::new(fix, policy.allows_unsafe_fixes)),
                 });
             }
         }
         violations.sort_by(|a, b| (a.start, &a.policy, &a.message).cmp(&(b.start, &b.policy, &b.message)));
         violations.dedup_by(|a, b| a.start == b.start && a.policy == b.policy && a.message == b.message);
-        Some(FileReport {
-            path: job.input.path.clone(),
-            source: Some(file.parsed.source.clone()),
-            violations,
-            failures,
-            load_error: None,
-        })
+        Some(FileCheck { violations, failures })
     }
 
     /// Runs one policy on one file with this thread's instance of it.
@@ -755,5 +841,29 @@ impl<'run> Checker<'run> {
             .entry((profile, index))
             .or_insert_with(|| policy.implementation.instantiate(&policy.options, limits));
         instance.check(file, &policy.options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_policy_contributes_fixes_when_it_may_apply_some() {
+        let (catalog, _) = Catalog::load(&[], Limits::default());
+        let enabled = |name: &str, allows_unsafe_fixes: bool| {
+            let entry = catalog.find(name).expect("a built-in policy");
+            EnabledPolicy {
+                info: Arc::new(entry.info.clone()),
+                options: BTreeMap::new(),
+                implementation: entry.implementation.clone(),
+                allows_unsafe_fixes,
+            }
+        };
+        assert!(enabled("Modern::ProhibitCloseHandle", false).contributes_fixes());
+        assert!(enabled("Malicious::ProhibitObfuscatedStrings", false).contributes_fixes());
+        assert!(!enabled("Bugs::RequireInclusiveMaxClients", false).contributes_fixes());
+        assert!(enabled("Bugs::RequireInclusiveMaxClients", true).contributes_fixes());
+        assert!(!enabled("Core::RequireParsableCode", true).contributes_fixes());
     }
 }

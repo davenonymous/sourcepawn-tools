@@ -57,8 +57,10 @@ return {
         print what it should not. Pass the text as an argument: `PrintToChat(client, "%s", text)`.
         Reported is the format argument of a function of `functions` when it is not fixed text and
         no argument follows it. Fixed text is a string literal, a name in capitals (most likely a
-        macro) or a `...` concatenation of those.
+        macro) or a `...` concatenation of those. The unsafe fix inserts `"%s", ` before the format
+        argument, so the text is printed as it is; a `%` meant as a specifier then shows literally.
     ]],
+    fixes = "unsafe",
     options = {
         functions = {
             default = default_functions,
@@ -73,8 +75,10 @@ return {
             local list = calls.arguments(node)
             local format = position and list[position]
             if format and #list == position and not is_fixed_text(format) then
+                local format_start = format:byte_range()
                 ctx:report(format, ("the format of %s() is `%s`, not fixed text"):format(name, format:text()), {
                     hint = ('pass it as an argument: "%%s", %s'):format(format:text()),
+                    fix = { edits = { { { start_byte = format_start, end_byte = format_start }, '"%s", ' } } },
                 })
             end
         end,

@@ -17,6 +17,7 @@ examples.
 - [The policy table](#the-policy-table)
 - [Options](#options)
 - [Entry points: `query`, `on_match`, `on` and `check`](#entry-points-query-on_match-on-and-check)
+- [Fixes](#fixes)
 - [The syntax tree](#the-syntax-tree)
 - [API reference](#api-reference)
   - [Conventions](#conventions)
@@ -449,6 +450,7 @@ The table and the tables in it are read as they are: metatables are ignored, so 
 | `themes` | list of strings | no | Each theme is a word of ASCII lower-case letters, digits, `_` and `-`, other than `and`, `or` and `not`. Default: none. A configuration file adds themes with `add_themes`. |
 | `applies_to` | list of strings | no | The file kinds the policy checks: `"sp"`, `"inc"` or both. Must not be empty. Default: both. See [File kinds](pawncritic.md#file-kinds). |
 | `options` | table | no | The options a configuration file may set; see [Options](#options). |
+| `fixes` | string | no | The kinds of fixes the policy attaches to its violations: `"safe"`, `"unsafe"` or `"both"`; see [Fixes](#fixes). Default: none, and the policy may attach no fix. |
 | `query` | string | one of `query`, `on`, `check` | A tree-sitter query run over the whole file; see [`query` and `on_match`](#query-and-on_match). |
 | `on_match` | function | no; needs `query` | Called for every match of `query`. |
 | `on` | table | one of `query`, `on`, `check` | Node kinds (strings) mapped to functions called for every node of that kind; see [`on`](#on). |
@@ -481,9 +483,9 @@ options = {
 | `description` | no | A string shown by `--explain` and, after the default, by `--print-config-template`. Keep it to one line. |
 
 Other keys of an option table are ignored. An option name is a string (numbers are converted to
-strings) of ASCII lower-case letters, digits and `_`, not empty. `severity`, `enabled` and
-`add_themes` cannot name an option, because those keys of a policy section configure the policy
-itself; such a name is a load error.
+strings) of ASCII lower-case letters, digits and `_`, not empty. `severity`, `enabled`,
+`add_themes` and `unsafe_fixes` cannot name an option, because those keys of a policy section
+configure the policy itself; such a name is a load error.
 
 | Type | Lua default | TOML value a configuration file may set | Value in `ctx.options` |
 |---|---|---|---|
@@ -599,9 +601,10 @@ fields, captures, alternatives `[...]`, quantifiers `?`, `*` and `+`, anchors an
 - It runs over the whole tree, nodes inside `ERROR` nodes included.
 
 Without `on_match`, every node a match captures as `@violation` is reported with the summary as
-message; other captures only serve the predicates. These reports count toward the [limit of 10000
-violations](#ctxreport) on one file, together with those of `ctx:report`. A query without a
-`@violation` capture and without `on_match` reports nothing.
+message, without a hint and without a [fix](#fixes); other captures only serve the predicates.
+These reports count toward the [limit of 10000 violations](#ctxreport) on one file, together with
+those of `ctx:report`. A query without a `@violation` capture and without `on_match` reports
+nothing.
 
 With `on_match`, the function is called once for every match as `on_match(captures, ctx, all)`:
 
@@ -615,8 +618,10 @@ With `on_match`, the function is called once for every match as `on_match(captur
   instead.
 
 Do not rely on the order of the matches; pawncritic sorts the violations afterwards.
-`Modern::ProhibitCloseHandle` captures the call and its arguments, and builds the hint from the
-arguments:
+A policy that reports `CloseHandle()` with a hint, as `Modern::ProhibitCloseHandle` does, captures
+the call and its arguments and builds the hint from the arguments (the real policy runs the same
+query with `file:query()` in `check`, since its fix looks up declarations of the whole file once;
+see [Fixes](#attaching-a-fix)):
 
 ```lua
 query = [[
@@ -650,12 +655,6 @@ the policy is loaded. `Modern::ProhibitTagCasts` reports every `old_type_cast` n
 ```lua
 local tags = pawn.library("tags")
 
-local replacements = {
-    Float = "float",
-    _ = "int",
-    bool = "bool",
-}
-
 return {
     -- name, severity, themes, summary, description ...
     on = {
@@ -663,7 +662,7 @@ return {
             local tag_node = node:child_by_field("type")
             local value_node = node:child_by_field("value")
             local tag = tags.name(tag_node:text())
-            local type_name = replacements[tag] or tag
+            local type_name = tags.type_name(tag) or tag
             ctx:report(node, ("old-style tag cast `%s:`; use `view_as<%s>(...)`"):format(tag, type_name), {
                 hint = ("view_as<%s>(%s)"):format(type_name, value_node:text()),
             })
@@ -708,8 +707,193 @@ end,
 
 On every file, a policy runs `query` (with `on_match`), then the `on` functions, then `check`.
 Violations are then sorted and merged as described in [Order](output-formats.md#order); of two
-merged violations, the first one reported, with its hint, is kept. An annotation silences a
+merged violations, the first one reported, with its hint and fix, is kept. An annotation silences a
 violation when it covers the line the violation starts on.
+
+## Fixes
+
+When a violation has one clear remedy, the policy can attach it as a fix: the edits that remove the
+violation. [`pawncritic --fix`](pawncritic.md#fixing) applies them, so a user does not have to edit
+each place by hand. A fix is code that pawncritic writes into someone's files, so attach one only
+where the replacement is certain; a violation without a fix is always fine, and the hint can still
+suggest what to write.
+
+### Declaring fixes
+
+A policy with fixes declares them with the key `fixes` in its [policy table](#the-policy-table):
+
+| `fixes` | The policy's fixes | Default of `unsafe` |
+|---|---|---|
+| `"safe"` | only safe fixes: they keep what the code does | `false` |
+| `"unsafe"` | only unsafe fixes: they change what the code does | `true` |
+| `"both"` | safe and unsafe fixes; each fix says which it is | `false` |
+
+`--fix` applies unsafe fixes only with `--unsafe-fixes` or `unsafe_fixes = true` in the policy's
+section (see [Safe and unsafe fixes](pawncritic.md#safe-and-unsafe-fixes)). `--explain` shows the
+declaration as the line `Fixes:`. A fix of a kind the policy does not declare, or any fix without a
+declaration, is an [error](#ctxreport-errors).
+
+### Attaching a fix
+
+The key `fix` of `extra` in [`ctx:report`](#ctxreport) holds the fix, in one of two forms:
+
+- **A string** replaces the range of the violation, the `target` of the call, with the string. The
+  fix is unsafe when the policy declares `fixes = "unsafe"`, safe otherwise.
+- **A table** `{ edits = { { target, text }, ... }, unsafe = BOOL }` lists the edits. Each edit
+  replaces the range of its `target`, given as for `ctx:report` (a node, a token table or a position
+  table), with `text`. A target with an empty range, such as a position table with only `line` and
+  `column`, inserts `text` there. `unsafe` is optional, `true` or `false`; its default comes from the
+  declaration, as in the table above. The table has no other keys, `edits` is a list without holes,
+  and each edit holds exactly its target and its text; anything else is an error of the policy, so a
+  misspelled key does not silently drop a fix.
+
+The edits of one fix must not overlap and must not start at the same byte, since their order would
+be a guess. Each fix needs at least one edit and may have at most 1000, with at most 64 KiB (65536
+bytes) of new text in all its edits together. The text is code: it must be valid UTF-8, and line
+breaks and tabs stay. A line break in it is written with the line ending of the file, so write
+`\n`.
+
+`fix = nil` reports the violation without a fix. Violations reported through `@violation` captures
+never have one; report them from `on_match` to attach a fix.
+
+`Modern::ProhibitCloseHandle` turns `CloseHandle(handle);` into `delete handle;`, but only where
+that keeps the code compiling and doing the same: the call is a statement of its own, and its one
+argument names a value `delete` takes. Everywhere else it reports the violation with a hint and no
+fix. Its helpers that find the declared type of the argument are left out here:
+
+```lua
+local declarations = pawn.library("declarations")
+
+-- type_definitions, argument_type and is_deletable_type: see the policy's source.
+
+-- The `delete` statement that replaces the call, when the call is a
+-- statement of its own and its one argument names a value of a type
+-- `delete` takes; otherwise nil.
+local function replacement(call, arguments, file_index)
+    if call:parent():kind() ~= "expression_statement" or call:has_error() then
+        return nil
+    end
+    local values = {}
+    for _, child in ipairs(arguments:named_children()) do
+        if child:kind() == "comment" then
+            return nil
+        end
+        values[#values + 1] = child
+    end
+    if #values ~= 1 then
+        return nil
+    end
+    local type_name, dimensions = argument_type(values[1], file_index)
+    if not type_name or dimensions ~= 0 or not is_deletable_type(type_name, file_index.definitions) then
+        return nil
+    end
+    return "delete " .. values[1]:text()
+end
+
+local close_handle_calls = [[
+    (call_expression
+        function: (identifier) @function (#eq? @function "CloseHandle")
+        arguments: (call_arguments) @arguments) @call
+]]
+
+return {
+    name = "Modern::ProhibitCloseHandle",
+    severity = 4,
+    themes = { "core", "modern" },
+    summary = "`CloseHandle()` is superseded by `delete`",
+    fixes = "safe",
+    check = function(file, ctx)
+        local file_index = nil
+        for captures in file:query(close_handle_calls) do
+            file_index = file_index
+                or { variables = declarations.variables_by_name(file), definitions = type_definitions(file) }
+            local argument = captures.arguments:text():sub(2, -2)
+            ctx:report(captures.call, nil, {
+                hint = ("delete %s;"):format(argument),
+                fix = replacement(captures.call, captures.arguments, file_index),
+            })
+        end
+    end,
+}
+```
+
+The violation's range is the call without its `;`, so the string fix replaces
+`CloseHandle(g_hTimer)` with `delete g_hTimer` and the `;` stays. `CloseHandle(CreateTimer(...));`
+gets no fix, since `delete` needs a variable, and neither does `if (CloseHandle(h))`, where the
+call is not a statement, nor `CloseHandle(data)` for a parameter `any data`, which `delete` does
+not take.
+
+The table form attaches several edits, or an insertion. A policy that wants `#pragma semicolon 1`
+at the top of a file, declared with `fixes = "unsafe"`, could insert it before line 1:
+
+```lua
+ctx:report({ line = 1 }, nil, {
+    fix = { edits = { { { line = 1 }, "#pragma semicolon 1\n" } } },
+})
+```
+
+### How fixes are applied
+
+pawncritic applies the fixes of a file in rounds and checks the file again after each round (see
+[How fixes are applied](pawncritic.md#how-fixes-are-applied)). For a policy, that means:
+
+- **Fixes may collide.** A fix that overlaps another fix, of the same policy or another, waits for
+  the next round, and is then made again from the new text by a new check. Keep each fix to the
+  code of its own violation.
+- **A fix must not break the parse.** A fix after which the file has more syntax errors is not
+  applied, and its violation is reported with `[fix failed]`.
+- **A fix must change the text.** A fix whose edits leave the text as it is is not applied, and its
+  violation is reported with `[fix failed]`.
+- **A fix must remove its violation.** After the fix, the policy checks the new text. If it reports
+  the same violation again, with a fix that changes the text again, the fixes of the file do not
+  settle: after 10 rounds the file is left unchanged, and the policy is reported as failed on it.
+- **Leave the layout alone.** Write the replacement as it would appear in the line; indentation and
+  line breaks around it stay as they are, and pawntidy is responsible for the layout.
+
+### Testing fixes
+
+`--fix --diff` shows what the fixes of a policy change, without changing a file. Run the policy alone
+on its test file, as in [Step 7: test it](#step-7-test-it). Suppose the chat policy of the first
+walk-through attaches an unsafe fix that renames the call: it declares `fixes = "unsafe"` and
+reports with `fix = { edits = { { captures.name, "CPrintToChatAll" } } }`. Its violation is then
+marked `[unsafe fix]`:
+
+```
+$ pawncritic --no-config --policy-path critic --single-policy ProhibitPrintToChatAll tests/chat.sp
+tests/chat.sp:7:2: [3] use the translated CPrintToChatAll() of our chat include file  Chat::ProhibitPrintToChatAll [unsafe fix]
+    7 |     PrintToChatAll("loaded");
+      |     ^^^^^^^^^^^^^^^^^^^^^^^^
+      = hint: CPrintToChatAll("%t", "Phrase")
+
+1 violation in 1 of 1 file (1 of severity 3).
+1 violation can be fixed with --fix --unsafe-fixes.
+```
+
+`--fix --unsafe-fixes --diff` shows the change. The line with the `no critic` annotation is not
+fixed:
+
+```
+$ pawncritic --no-config --policy-path critic --single-policy ProhibitPrintToChatAll --fix --unsafe-fixes --diff tests/chat.sp
+--- a/tests/chat.sp
++++ b/tests/chat.sp
+@@ -4,6 +4,6 @@
+ #include <sourcemod>
+ 
+ public void OnPluginStart() {
+-	PrintToChatAll("loaded");
++	CPrintToChatAll("loaded");
+ 	PrintToChatAll("again"); // no critic (PrintToChatAll) - shown before translations load
+ }
+Fixed 1 violation in 1 file.
+No violations in 1 file.
+```
+
+Check two more things on a copy of the test file: after `--fix --unsafe-fixes`, the file must still
+mean what you expect, and a second `--fix --unsafe-fixes --diff` must print no diff. A fix whose
+result is fixed again on the next run does not remove its violation.
+
+The built-in policies keep the expected result in a `.fixed` file next to their fixture; see
+[Policy fixtures](architecture.md#policy-fixtures).
 
 ## The syntax tree
 
@@ -979,10 +1163,17 @@ line:
 ctx:report({ line = number, column = utf8.len(text:sub(1, last_code)) + 1, end_column = utf8.len(text) + 1 })
 ```
 
-`message` is a string, or `nil` for the policy's `summary`. `extra` is `nil` or a table; its key
-`hint` is a string shown below the message, and other keys are ignored. A message and a hint may be
-at most 1000 bytes long. Control characters in them, line breaks included, become spaces, and
-invalid UTF-8 becomes the replacement character.
+`message` is a string, or `nil` for the policy's `summary`. `extra` is `nil` or a table with these
+keys, all optional; other keys are ignored:
+
+| Key | Meaning |
+|---|---|
+| `hint` | A string shown below the message. |
+| `fix` | The [fix](#fixes) of the violation: a string that replaces the violation's range, or a table `{ edits = { { target, text }, ... }, unsafe = BOOL }`. Needs a `fixes` declaration; see [Attaching a fix](#attaching-a-fix). |
+
+A message and a hint may be at most 1000 bytes long. Control characters in them, line breaks
+included, become spaces, and invalid UTF-8 becomes the replacement character. The text of a fix is
+code and is not changed this way.
 
 A policy may have at most 10000 violations on one file, reported through `ctx:report` and
 `@violation` captures together. The 10001st, by either route, raises the error
@@ -1044,7 +1235,10 @@ the `Malicious::` and `Security::` policies.
 | `calls.call_kinds` | The node kinds that call something by name: `call_expression` and `new_expression`. Pass it to `file:find`. |
 | `calls.name(call)` | Two values: the name a `call_expression` or `new_expression` calls, and whether it is a method. `Name(...)` gives `"Name", false`, `x.Name(...)` gives `"Name", true`, `new Name(...)` gives `"Name", false`; any other callee gives `nil`. |
 | `calls.arguments(call)` | A list of the argument nodes of a call, comments left out; empty when it has none. |
-| `calls.string_value(node)` | The value of a `string_literal`, or of a `binary_expression` with the operator `...` whose sides both have one, with its escapes decoded: `\xNN` (hex) and `\NNN` (decimal), each with an optional `;`, `\n`, `\r`, `\t`, `\a`, `\b`, `\f`, `\v`, `\e`, and any other escaped character as itself. `nil` for any other node. |
+| `calls.string_value(node)` | The value of a `string_literal`, or of a `binary_expression` with the operator `...` whose sides both have one, with its escapes decoded as `calls.decode_literal` does. `nil` for any other node. |
+| `calls.literal_pieces(body)` | A list of the pieces of the body of a string literal, the text between its quotes, as the compiler reads it: each escape and each other character is a piece `{ text, value, numeric }`, with the text as written, the character it stands for, and `true` in `numeric` for a numeric escape. A numeric escape is `\x` with up to two hex digits or a backslash with every decimal digit after it, each with an optional `;` that belongs to it, and stands for its code modulo 256; `\n`, `\r`, `\t`, `\a`, `\b`, `\f`, `\v` and `\e` stand for their control characters, and a backslash before any other character for that character. |
+| `calls.decode_literal(body)` | The value of the body of a string literal: the values of its `calls.literal_pieces` joined. |
+| `calls.encode_literal(value)` | The body of a string literal whose value is `value`: printable ASCII and bytes from 128 as themselves, `"` and the backslash after a backslash, line breaks and tabs as `\n`, `\r` and `\t`, and other control characters as `\xNN;`. `calls.decode_literal(calls.encode_literal(value))` is `value`. |
 | `calls.builders` | A table mapping the functions that write a string into a buffer to `{ output = N, template = M }`, the positions of the buffer and of the text written: `Format`, `FormatEx`, `VFormat`, `strcopy`, `StrCat` (1 and 3) and `BuildPath` (2 and 4). |
 | `calls.literal_sources(argument)` | A list of the literal values an argument node stands for, each `{ node, value, builder, builder_call }`: the argument itself when `calls.string_value` has a value for it (without `builder`); for an `identifier`, the template literal of each call of `calls.builders` (not a method) that starts before the argument in the same function and has the identifier as its buffer, with the builder's name and call. Empty otherwise, also at the top level. |
 | `calls.parse_positions(list, option)` | For a list option of entries `Name:N` or `Name:N,M`: a table mapping each name to the list of its numbers. A malformed entry raises ``option `<option>`: `<entry>` is not of the form Name:N``. The result is kept for as long as `list` is the same table, so it may be called for every file. |
@@ -1109,14 +1303,19 @@ tests/vote.sp:8:16: [3] the map is changed with a command; use ForceChangeLevel(
 
 #### Library `declarations`
 
-`pawn.library("declarations")`: where local variables are declared and used, and where a declaration
-may move to. It holds the analysis of `Variables::RequireLateDeclarations` and
-`Variables::RequireNarrowDeclarations`.
+`pawn.library("declarations")`: where variables are declared and used, which declaration a name
+refers to and what type it declares, and where a local declaration may move to. It holds the analysis
+of `Variables::RequireLateDeclarations` and `Variables::RequireNarrowDeclarations`, and
+`Modern::ProhibitCloseHandle` finds the type of its argument with it.
 
 | Member | Returns |
 |---|---|
 | `declarations.references_by_name(file)` | A table that maps each name to the list of `identifier` nodes of `file` with that text, in document order. It leaves out the `field` of a `field_access` or `scope_access`, the `scope` of a `scope_access` and the `arg_name` of a `named_arg`; every other identifier counts, also the names of functions, types and the declared variables themselves. |
 | `declarations.analyze(declaration, references)` | For a `variable_declaration` node and the result of `declarations.references_by_name`: `nil`, or a table that describes the variable's uses; see below. |
+| `declarations.variables_by_name(file)` | A table that maps each name to the list of the nodes that declare a variable of that name, in document order: `variable_declaration`, `old_variable_declaration` and `parameter_declaration` nodes with a `name`. |
+| `declarations.visible_declaration(identifier, variables)` | For an `identifier` node and the result of `declarations.variables_by_name`: the declaration the name refers to at that place, or `nil` when the file declares none. A parameter is visible in its function (not in a forward, native or typedef), a local from its declaration to the end of its block or `for` statement, a global in the whole file. Of the visible declarations, the one of the innermost scope wins, and within one scope the last. |
+| `declarations.declared_type(declaration)` | Two values for a declaration of a variable, a parameter or an `enum_struct_field`: the type it declares and its number of dimensions, those after the name and those of an array type such as `char[]` together. The type is as written for a new declaration, `tags.type_name` of the tag for an old one, and `int` for an old declaration without a tag; `nil` for a tag group. |
+| `declarations.is_const(declaration)` | `true` when the declaration, or for a declarator its statement, has a storage class with `const`. |
 
 `declarations.analyze` returns `nil` when any of these holds:
 
@@ -1165,11 +1364,13 @@ with no other argument using the array.
 #### Library `lines`
 
 `pawn.library("lines")`: the code lines of a file, the lines that a token other than a
-`line_comment` or `block_comment` touches.
+`line_comment` or `block_comment` touches, where the code starts, and how a fix inserts a line.
 
 | Member | Returns |
 |---|---|
 | `lines.code_lines(file)` | Two values: a set of the numbers of the code lines (each mapped to `true`), and their count. A token over several lines, such as a continued directive, makes each of them a code line. |
+| `lines.code_start(file)` | The number of the line the first token other than a comment starts on, or `file:line_count() + 1` when the file has only comments or nothing. |
+| `lines.insertion(file, number, text)` | Two values, the target and the text of a fix edit that puts `text` on a line of its own before line `number`; when `number` is greater than `file:line_count()`, after the last line, with a line break added first if the file does not end in one. `nil` when the line would become part of a token: when the start of line `number` lies inside a token, such as a block comment or a directive continued from the line before, or, after the last line, when the file ends in an unterminated block comment or a directive ending in a backslash. |
 
 `Complexity::ProhibitLongFiles` uses the count:
 
@@ -1204,11 +1405,14 @@ lead. It holds the analysis of the `Security::` file policies.
 
 #### Library `tags`
 
-`pawn.library("tags")`: the tags of old Pawn, such as `Float:`.
+`pawn.library("tags")`: the tags of old Pawn, such as `Float:`, and the new-style types they stand
+for. It is the base of the `Modern::` policies that rewrite tags.
 
 | Member | Returns |
 |---|---|
 | `tags.name(tag)` | The name of a tag as written: when `tag` ends with `:`, the text before the colon without the whitespace at its start and end (`Float:` and `Float :` give `Float`); otherwise `tag` unchanged. |
+| `tags.type_name(tag)` | The new-style type a tag stands for, with or without its colon: `float` for `Float`, `char` for `String`, `int` for `_`, and the tag's own name when it is a plain name (an ASCII letter or `_`, then letters, digits and `_`), such as `bool` or `Handle`. `nil` for a tag group such as `{Float,_}:`. |
+| `tags.type_edit(old_type, text)` | A fix edit, for the `edits` list of a fix, that replaces an `old_type` node and the whitespace after it, up to the start of the node after it, with `text`: for the tag of `Float:speed`, `tags.type_edit(node, "float ")` makes `float speed`. |
 
 #### Library `taint`
 
@@ -1376,12 +1580,12 @@ rows from `severity` on, `<reason>` starts with `policy <name>: `.
 | The top-level code is stuck in one call of a Lua standard library function past the watchdog's allowance | `the policy hung while loading and was given up after <n.n> s` |
 | pawncritic crashed while loading the policy (an internal error) | `the policy crashed while loading: <message>` |
 | The file returns no table | `the policy file must return a table, it returns a <type>` |
-| A key not in the policy table | ``unknown key `<key>` in the policy table; known keys are name, severity, themes, summary, description, applies_to, options, query, on_match, on, check`` |
+| A key not in the policy table | ``unknown key `<key>` in the policy table; known keys are name, severity, themes, summary, description, applies_to, options, fixes, query, on_match, on, check`` |
 | `name` missing, empty or only whitespace | `` `name` must be a non-empty string `` |
 | `name` not a string | `` `name` must be a string, not a <type> `` |
 | `name` without a category | ``the name `<name>` must look like `Category::PolicyName` `` |
 | `severity` not an integer from 1 to 5 | `` `severity` must be an integer from 1 to 5 `` |
-| `summary`, `description` or `query` not a string | `` `<key>` must be a string, not a <type> `` |
+| `summary`, `description`, `fixes` or `query` not a string | `` `<key>` must be a string, not a <type> `` |
 | `summary` missing, empty or only whitespace | `` `summary` must be a non-empty string `` |
 | `summary` with a line break (`\n`) | `` `summary` must be a single line `` |
 | A wrong theme | ``the theme `<theme>` must be a lowercase word other than and, or and not`` |
@@ -1389,6 +1593,7 @@ rows from `severity` on, `<reason>` starts with `policy <name>: `.
 | `applies_to` empty | `` `applies_to` must name at least one file kind `` |
 | `applies_to` with another kind | `` `applies_to` names the unknown file kind `<kind>`; use sp and inc `` |
 | A mistake in `options` | See [Option declaration errors](#option-declaration-errors). |
+| `fixes` other than `safe`, `unsafe` and `both` | `` `fixes` must be one of safe, unsafe, both, not `<value>` `` |
 | `query` invalid | `invalid query: ` and tree-sitter's error |
 | `query` longer than 64 KiB | `the query is <n> bytes long, more than the 65536 allowed` |
 | `query` nesting more than 256 levels deep, outside its strings and `;` comments: every open `(` and `[` is a level, and every field prefix (`name:`) one more until the bracket after it closes | `the query nests deeper than 256 levels` |
@@ -1422,7 +1627,7 @@ Five more errors concern the `options` table itself, after `policy <name>: `:
 | An entry whose value is not a table | `` `options` must map option names to tables `` |
 | An empty name | `an option name must not be empty` |
 | A name with other characters than ASCII lower-case letters, digits and `_` | ``the option name `<option>` must be lowercase with underscores`` |
-| The name `severity`, `enabled` or `add_themes` | ``the option name `<option>` is taken: a policy section's `<option>` configures the policy itself`` |
+| The name `severity`, `enabled`, `add_themes` or `unsafe_fixes` | ``the option name `<option>` is taken: a policy section's `<option>` configures the policy itself`` |
 
 ### `ctx:report` errors
 
@@ -1441,6 +1646,22 @@ These calls of [`ctx:report`](#ctxreport) raise an error, which stops the policy
 | An end before the start | `ctx:report got an end before the start` |
 | A message or hint longer than 1000 bytes | `ctx:report got a message of <n> bytes, more than 1000` (or `hint`) |
 | A call after 10000 violations on one file, those of `@violation` captures included | `the policy reported more than 10000 violations on one file` |
+| `fix` neither a string nor a table | ``ctx:report needs `fix` to be a string or a table, got a <type>`` |
+| A fix from a policy without a `fixes` declaration | ``ctx:report got a fix, but the policy declares no `fixes` `` |
+| A fix of a kind the policy does not declare | ``ctx:report got an unsafe fix, but the policy declares `fixes = "safe"` `` (or `a safe fix` and `"unsafe"`) |
+| A key of a fix table other than `edits` and `unsafe` | ``ctx:report got the unknown key `<key>` in `fix`; known keys are edits, unsafe`` |
+| `unsafe` of a fix table neither `nil` nor a boolean | ``ctx:report needs `fix.unsafe` to be a boolean, got a <type>`` |
+| `fix.edits` not a table | ``ctx:report needs `fix.edits` to be a list of edits, got a <type>`` |
+| `fix.edits` with a key other than 1 to its length, or a hole | ``ctx:report needs `fix.edits` to be a list, got the key `<key>` `` or ``ctx:report needs `fix.edits` to be a list, got a hole at <n>`` |
+| An edit that is not a table | ``ctx:report needs edit <n> of the fix to be a `{ target, text }` table, got a <type>`` |
+| An edit with a key other than 1 and 2 | ``ctx:report needs edit <n> of the fix to be a `{ target, text }` table, got the key `<key>` `` |
+| The text of an edit not a string | `ctx:report needs the text of edit <n> of the fix to be a string, got a <type>` |
+| A wrong target of an edit, or text that is too long or not valid UTF-8 | The errors of a wrong `target` above, or of the text below, followed by ` (edit <n> of the fix)`. |
+| A fix without edits | `ctx:report: a fix needs at least one edit` |
+| Two edits of a fix that overlap or start at the same byte | `ctx:report: the edits at bytes <start>..<end> and <start>..<end> of a fix overlap` |
+| More than 1000 edits | `ctx:report got a fix with more than 1000 edits` |
+| More than 64 KiB of new text, in one edit or in all edits of the fix | `ctx:report got a fix with <n> bytes of new text, more than 65536` |
+| New text that is not valid UTF-8 | `ctx:report got a fix whose text is not valid UTF-8` |
 
 ### Failures while checking a file
 
@@ -1461,3 +1682,7 @@ in one worker thread for one configuration file.
 | pawncritic crashed while running the policy (an internal error) | `crashed: <message>` | As for the time limit, each reported with `skipped: the policy crashed on an earlier file (<message>)`. |
 | The watchdog | `the policy hung and was given up after <n.n> s; it is skipped on every file from then on` | The policy is skipped on every later file, each reported with `skipped: the policy hung on an earlier file and was given up after <n.n> s`. The violations it reported on the file are dropped, since the file is checked again without it. |
 | The state cannot be loaded in a worker thread | `cannot load: ` and the reason | Every file of that state reports the same. |
+| With `--fix`, the policy's fixes still change the file after 10 rounds (see [How fixes are applied](#how-fixes-are-applied)) | `its fixes did not settle within 10 rounds; the file is left unchanged` | The file stays as it was read. The policy runs again on the next file. |
+
+With `--fix`, a file is checked once per round of fixing; a policy that fails in several of these
+checks is reported once, with its first failure on the file.

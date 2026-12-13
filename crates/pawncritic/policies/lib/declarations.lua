@@ -1,8 +1,12 @@
 -- Copyright 2026 davenonymous
 
--- Where the local variables of a file are declared and used, and where a
--- declaration may move to: the analysis of Variables::RequireLateDeclarations
--- and Variables::RequireNarrowDeclarations.
+-- Where the variables of a file are declared and used: which declaration a
+-- name refers to and what type it declares, and where a local declaration
+-- may move to, the analysis of Variables::RequireLateDeclarations and
+-- Variables::RequireNarrowDeclarations.
+
+local functions = pawn.library("functions")
+local tags = pawn.library("tags")
 
 local constant_kinds = pawn.set({
     "int_literal", "float_literal", "char_literal", "string_literal", "packed_string_literal", "bool_literal", "null",
@@ -275,7 +279,119 @@ local function analyze(declaration, references)
     }
 end
 
+-- The kinds of nodes that declare one named variable.
+local variable_kinds = { "variable_declaration", "old_variable_declaration", "parameter_declaration" }
+
+-- The kinds of nodes a local declaration is visible in to its end.
+local local_scope_kinds = { "block", "for_statement" }
+
+-- Every declaration of a variable in the file by its name, in document
+-- order: globals, locals and the parameters of functions with a body.
+local function variables_by_name(file)
+    local variables = {}
+    for _, declaration in ipairs(file:find(variable_kinds)) do
+        local name = declaration:child_by_field("name")
+        if name then
+            local list = variables[name:text()] or {}
+            list[#list + 1] = declaration
+            variables[name:text()] = list
+        end
+    end
+    return variables
+end
+
+-- The node a declaration is visible in, and whether it is visible there
+-- before it, as a global is; nil for a parameter of a function without a
+-- body, such as a forward or a typedef.
+local function scope_of(declaration)
+    if declaration:kind() == "parameter_declaration" then
+        return declaration:ancestor(functions.kinds), true
+    end
+    local scope = declaration:ancestor(local_scope_kinds)
+    if scope then
+        return scope, false
+    end
+    return declaration:ancestor("source_file"), true
+end
+
+-- The declaration the identifier `use` refers to, from `variables_by_name`:
+-- of those whose scope holds the use, and that come before it unless they
+-- are globals or parameters, the one of the innermost scope, the last one
+-- there. nil when the file declares no such variable.
+local function visible_declaration(use, variables)
+    local found, found_scope = nil, nil
+    local use_start = use:byte_range()
+    for _, declaration in ipairs(variables[use:text()] or {}) do
+        local scope, visible_before = scope_of(declaration)
+        local is_visible = scope and scope:contains(use) and (visible_before or declaration:byte_range() < use_start)
+        if is_visible and (not found_scope or scope:id() >= found_scope:id()) then
+            found, found_scope = declaration, scope
+        end
+    end
+    return found
+end
+
+-- The number of `dimension` and `fixed_dimension` children of a node.
+local function dimension_count(node)
+    local count = 0
+    for _, child in ipairs(node:named_children()) do
+        if child:kind() == "dimension" or child:kind() == "fixed_dimension" then
+            count = count + 1
+        end
+    end
+    return count
+end
+
+-- The node of the type a declaration names: the `type` of a parameter or
+-- an enum struct field, or of the statement that holds a declarator.
+local function type_node_of(declaration)
+    local owner = declaration:kind() == "variable_declaration" and declaration:parent() or declaration
+    for _, child in ipairs(owner:children_by_field("type")) do
+        if child:is_named() then
+            return child
+        end
+    end
+    return nil
+end
+
+-- The type a declaration of a variable, a parameter or an enum struct field
+-- declares, and its number of dimensions: `int` for an old declaration
+-- without a tag, the type a tag stands for, the type as written otherwise.
+-- nil for a tag group or a declaration without a type.
+local function declared_type(declaration)
+    local dimensions = dimension_count(declaration)
+    local type_node = type_node_of(declaration)
+    if not type_node then
+        return declaration:kind() == "old_variable_declaration" and "int" or nil, dimensions
+    end
+    if type_node:kind() == "old_type" then
+        return tags.type_name(type_node:text()), dimensions
+    end
+    if type_node:kind() == "array_type" then
+        dimensions = dimensions + dimension_count(type_node)
+        type_node = type_node:named_children()[1]
+    end
+    return type_node and type_node:text(), dimensions
+end
+
+-- Whether a declaration is `const`: its own storage class or, for a
+-- declarator, that of its statement.
+local function is_const(declaration)
+    local is_declarator = declaration:kind() == "variable_declaration" or declaration:kind() == "old_variable_declaration"
+    local owner = is_declarator and declaration:parent() or declaration
+    for _, child in ipairs(owner:named_children()) do
+        if child:kind() == "variable_storage_class" and child:text():find("const") then
+            return true
+        end
+    end
+    return false
+end
+
 return {
     references_by_name = references_by_name,
     analyze = analyze,
+    variables_by_name = variables_by_name,
+    visible_declaration = visible_declaration,
+    declared_type = declared_type,
+    is_const = is_const,
 }

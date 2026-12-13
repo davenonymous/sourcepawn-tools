@@ -76,8 +76,8 @@ of context, and exits with 1 if there is one. A relative path appears in the hea
 and `b/<path>`, so the diff applies with `git apply` or `patch -p1`; an absolute path appears
 unchanged in both headers.
 
-On a terminal, or with `--color always`, the diff is colored: headers bold, added lines green,
-removed lines red, `@@` lines cyan. Written to a file or a pipe without color, it holds the exact
+On a terminal, or with `--color always`, the diff is colored: headers bold (the `---` and `+++`
+lines before the first hunk of each file), added lines green, removed lines red, `@@` lines cyan. Written to a file or a pipe without color, it holds the exact
 bytes of both versions and applies as a patch (see also [Control characters in the
 output](#control-characters-in-the-output)).
 

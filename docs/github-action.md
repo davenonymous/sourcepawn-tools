@@ -4,8 +4,9 @@ SourcePawn Lint runs pawncritic, and on request `pawntidy --check`, in a GitHub 
 Without it, each workflow would have to download and verify the tools and turn their output into
 GitHub annotations and a summary itself. One step installs the tools, checks the SourcePawn files of
 the checkout, and reports the result: as GitHub annotations on the lines of a pull request or as
-code scanning alerts, in a job summary, and in step outputs. The step fails on violations, on files
-that would be reformatted, and on runs that could not be completed.
+code scanning alerts, in a job summary, and in step outputs. On request it also shows what
+`pawncritic --fix` would change, as a diff and a patch. The step fails on violations, on files that
+would be reformatted, and on runs that could not be completed.
 
 ```yaml
 - uses: actions/checkout@v5
@@ -22,6 +23,7 @@ The options of the tools themselves are documented in [pawncritic.md](pawncritic
 - [Versions and downloads](#versions-and-downloads)
 - [Reporting](#reporting)
 - [Job summary](#job-summary)
+- [Fixes](#fixes)
 - [Changed files only](#changed-files-only)
 - [When the step fails](#when-the-step-fails)
 - [Runner requirements](#runner-requirements)
@@ -173,6 +175,40 @@ violations, a way to keep a legacy code base from getting worse while it is clea
 A run that pawncritic or pawntidy cannot complete still fails the step; see [When the step
 fails](#when-the-step-fails).
 
+### Showing the fixes
+
+With `fix: true`, the job summary shows what `pawncritic --fix` would change as a diff, and the
+patch is attached to the workflow run as the artifact `pawncritic-fixes`. The checkout is not
+changed, so a contributor applies the patch locally, or runs `pawncritic --fix` there:
+
+```yaml
+- uses: actions/checkout@v5
+- uses: davenonymous/sourcepawn-tools@v0
+  with:
+    paths: scripting
+    fix: true
+```
+
+`unsafe-fixes: true` adds the [unsafe fixes](pawncritic.md#safe-and-unsafe-fixes). An artifact name
+can be used once per workflow run, so in a matrix give `fix: true` to one job only:
+
+```yaml
+jobs:
+  lint:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: davenonymous/sourcepawn-tools@v0
+        with:
+          paths: scripting
+          fix: ${{ matrix.os == 'ubuntu-latest' }}
+```
+
+See [Fixes](#fixes) for the summary section, the artifact and how to apply the patch.
+
 ### Custom policies, severity and themes
 
 Loads the custom policies below `tools/critic` as well, reports down to severity 2, and leaves out
@@ -234,6 +270,8 @@ All inputs are optional.
 | [`sarif`](#input-sarif) | `false` | Upload SARIF to code scanning instead of writing GitHub annotations. |
 | [`changed-only`](#input-changed-only) | `false` | Check only the changed SourcePawn files. |
 | [`fail-on-violations`](#input-fail-on-violations) | `true` | Fail on violations and unformatted files. |
+| [`fix`](#input-fix) | `false` | Show what `pawncritic --fix` would change, as a diff and a patch artifact. |
+| [`unsafe-fixes`](#input-unsafe-fixes) | `false` | With `fix`, also show the unsafe fixes. |
 
 ### Input: `paths`
 
@@ -284,6 +322,9 @@ Further pawncritic arguments, split like a POSIX shell command line:
 The arguments come after those of `severity`, `theme` and `config`, and before the paths. The
 options are listed in [Command line options](pawncritic.md#command-line-options). The action chooses
 the output format itself (see [Reporting](#reporting)), so do not pass `--format` or `--template`.
+Do not pass `--fix`, `--diff` or `--unsafe-fixes` either: every run of pawncritic gets these
+arguments, and `--fix` would rewrite the files of the checkout. Use the inputs [`fix`](#input-fix)
+and [`unsafe-fixes`](#input-unsafe-fixes) instead.
 
 ### Input: `tidy`
 
@@ -321,10 +362,26 @@ See [Changed files only](#changed-files-only) and [Input booleans](#input-boolea
 reports them and passes. A run that pawncritic or pawntidy cannot complete fails the step either
 way. See [When the step fails](#when-the-step-fails) and [Input booleans](#input-booleans).
 
+### Input: `fix`
+
+`true` runs pawncritic once more with `--fix --diff`, which changes no file, and shows the diff
+in the job summary and as the artifact `pawncritic-fixes`. The checkout stays as it is. It does not
+change which violations are reported or whether the step fails. See [Fixes](#fixes) and [Input
+booleans](#input-booleans).
+
+### Input: `unsafe-fixes`
+
+`true` passes `--unsafe-fixes` to the run of [`fix`](#input-fix), so the diff also holds the
+[unsafe fixes](pawncritic.md#safe-and-unsafe-fixes) of every policy. It needs `fix: true`; without
+it, the action stops with `input unsafe-fixes needs fix: true`. A policy section with
+`unsafe_fixes = true` in the configuration file allows the unsafe fixes of that policy without this
+input. See [Input booleans](#input-booleans).
+
 ### Input booleans
 
-`tidy`, `sarif`, `changed-only` and `fail-on-violations` take `true` or `false`, in any letter case.
-Any other value stops the action; see [Errors of the action itself](#errors-of-the-action-itself).
+`tidy`, `sarif`, `changed-only`, `fail-on-violations`, `fix` and `unsafe-fixes` take `true` or
+`false`, in any letter case. Any other value stops the action; see [Errors of the action
+itself](#errors-of-the-action-itself).
 
 ## Outputs
 
@@ -333,6 +390,8 @@ Any other value stops the action; see [Errors of the action itself](#errors-of-t
 | `violations` | The number of violations pawncritic reported. `0` when no file was checked. |
 | `unformatted` | The number of files pawntidy would reformat. `0` without `tidy: true` or when no file was checked. |
 | `sarif-file` | The path of the SARIF file, `$RUNNER_TEMP/pawncritic.sarif`, with `sarif: true`. Empty without it, when `changed-only` left no file to check, and when pawncritic stopped before writing the file. |
+| `fixable` | The number of files `pawncritic --fix` would change, with `fix: true`. `0` without it, when no fix applies, when no file was checked, and when the run of `--fix --diff` could not be completed. |
+| `fix-patch` | The path of the patch file, `$RUNNER_TEMP/pawncritic-fixes.patch`, with `fix: true` when a fix applies. Empty otherwise. |
 | `version` | The sourcepawn-tools version that ran, such as `0.2.1`. With `version: source`, the version in the action's `Cargo.toml`. |
 
 `sarif-file` lets a later step keep the report, for example as an artifact of the run:
@@ -416,8 +475,9 @@ from the cache are not checked against `SHA256SUMS` again.
 
 pawncritic runs once over the files with `--format json`. Its result gives the GitHub annotations,
 the job summary, the outputs and the decision whether the step fails. With `sarif: true` it runs a
-second time over the same files with `--format sarif`. Problems that make pawncritic's result
-incomplete appear in the step log, from the first run.
+second time over the same files with `--format sarif`, and with `fix: true` once more with
+`--fix --diff` (see [Fixes](#fixes)). Problems that make pawncritic's result incomplete appear in
+the step log, from the first run.
 
 ### GitHub annotations
 
@@ -503,7 +563,14 @@ or an incomplete run. It contains:
      every policy that failed on a file, with its file and policy. Problems found before checking,
      such as a custom policy that could not be loaded, are not in pawncritic's [JSON
      output](output-formats.md#--format-json) and only in the step log.
-4. With `tidy: true`, under `pawntidy`, one of:
+4. With `fix: true`, under `Fixes`, one of:
+   - `pawncritic --fix would change nothing.`;
+   - `pawncritic --fix could not complete the run; its errors are in the log of this step.`, when
+     the run of `--fix --diff` wrote no report;
+   - otherwise `` `pawncritic --fix` would fix <n> violations in <m> files. ``, followed by
+     ``The patch is the artifact `pawncritic-fixes` of this run.``, and the diff in a collapsed
+     block `The diff`. See [Fixes](#fixes).
+5. With `tidy: true`, under `pawntidy`, one of:
    - `Every file is formatted.`;
    - `pawntidy could not complete the run; its errors are in the log of this step.`, when pawntidy
      stopped before checking any file;
@@ -546,6 +613,76 @@ Files pawntidy would reformat (1; `pawntidy --write` fixes them):
 - `tests/action/dirty/dirty.sp`
 ```
 
+## Fixes
+
+Many violations come with a [fix](pawncritic.md#fixing) that pawncritic can apply by itself. With
+`fix: true`, the action shows those fixes, so a contributor sees the remedy next to the violation
+and can apply it in one step. The action never changes the checkout and never commits: it only
+shows the change.
+
+After its first run, the action runs pawncritic once more over the same files with the same
+`severity`, `theme`, `config` and `args`, adding `--fix --diff --color never --format json`, and
+`--unsafe-fixes` with `unsafe-fixes: true`. `--diff` keeps pawncritic from writing any file; it
+prints the diff of the fixes instead. This run does not change the reported violations, the
+[outputs](#outputs) other than `fixable` and `fix-patch`, or whether the step fails.
+
+### The Fixes section of the job summary
+
+The [job summary](#job-summary) gets a section `Fixes` after the one of pawncritic. When a fix
+applies, it names the counts, points to the artifact, and holds the diff in a collapsed block,
+which GitHub shows as `The diff` until it is opened. A diff longer than 200000 characters is cut
+there and followed by `The diff is cut here; the patch file has all of it.` The job summary of a run
+on `tests/action/dirty` with `fix: true`:
+
+````markdown
+### Fixes
+
+`pawncritic --fix` would fix 1 violation in 1 file. The patch is the artifact `pawncritic-fixes` of this run.
+
+<details><summary>The diff</summary>
+
+```diff
+--- a/tests/action/dirty/dirty.sp
++++ b/tests/action/dirty/dirty.sp
+@@ -6,6 +6,6 @@
+ Handle g_hTimer;
+ 
+ public void OnPluginEnd() {
+-    if (g_hTimer != null) CloseHandle(g_hTimer);
++    if (g_hTimer != null) delete g_hTimer;
+ 	g_hTimer = null;
+ }
+```
+
+</details>
+````
+
+### The patch artifact
+
+When a fix applies, the action writes the diff to `$RUNNER_TEMP/pawncritic-fixes.patch`, sets the
+output `fix-patch` to that path, and uploads the file with `actions/upload-artifact@v4` as the
+artifact `pawncritic-fixes` of the workflow run. The upload needs no permissions beyond the
+defaults. It runs also when the step then fails because of violations.
+
+An artifact name can be used once per workflow run. In a matrix, give `fix: true` to one job only
+(see [Showing the fixes](#showing-the-fixes)). A failed upload does not fail the step; the action
+writes this warning and carries on:
+
+```
+The upload of the patch artifact pawncritic-fixes failed (artifact names are unique per workflow run: give fix: true to one job of a matrix); the job summary shows the diff.
+```
+
+To apply the patch, download the artifact from the page of the workflow run, unpack it and apply it
+at the root of the repository:
+
+```sh
+git apply pawncritic-fixes.patch
+```
+
+The paths in the patch have the `a/` and `b/` prefixes `git apply` expects when the
+[`paths`](#input-paths) are relative, as they are by default. Running `pawncritic --fix` locally,
+with the same configuration, gives the same change.
+
 ## Changed files only
 
 On a large, older code base, a pull request should get feedback on what it touched, not on every old
@@ -582,8 +719,8 @@ When the base commit is not in the checkout, the action fetches it with
 enough. When that fetch fails, the action checks every file below `paths` and writes the notice
 `changed-only: could not fetch <sha>, checking all paths`.
 
-When no file is left to check, neither tool runs, the counts are `0`, `sarif-file` is empty and the
-step passes.
+When no file is left to check, neither tool runs, the counts and `fixable` are `0`, `sarif-file` and
+`fix-patch` are empty and the step passes.
 
 On `pull_request`, `actions/checkout` checks out the merge commit, so the diff holds the pull
 request's changes. On `pull_request_target`, it checks out the base branch, so the diff is empty or
@@ -625,6 +762,7 @@ annotations titled `SourcePawn Lint`:
 |---|---|
 | `input paths is empty: give at least one path, one per line` | [`paths`](#input-paths) has no path. |
 | `input <name> must be true or false, not '<value>'` | A [boolean input](#input-booleans) has another value. |
+| `input unsafe-fixes needs fix: true` | [`unsafe-fixes`](#input-unsafe-fixes) is `true` and `fix` is not. |
 | `no release build for <os> <arch>; supported runners: Linux X64, Windows X64` | The runner is not supported; see [Runner requirements](#runner-requirements). |
 | `cannot tell which repository the action comes from: github.action_repository is empty and <path> is not below _actions/OWNER/REPO/REF` | GitHub did not name the action's repository, the action is not in the workspace, and its path names no repository; see [Where releases are downloaded from](#where-releases-are-downloaded-from). |
 | `SHA256SUMS of the release lists no <archive>` | The release's `SHA256SUMS` has no line for the archive. |
@@ -632,8 +770,8 @@ annotations titled `SourcePawn Lint`:
 | `<archive> holds an entry the data filter refuses: <error>` | The release archive holds an entry that `tarfile`'s data filter does not unpack, such as a link out of the archive. |
 | `<archive> holds <name>, which is neither a regular file nor a directory`, `<archive> holds the absolute path <name>`, `<archive> holds <name>, which leaves the archive's directory` | On a Python without `tarfile`'s data filter, the release archive holds an entry the action does not unpack. |
 | `program not found: <program>` | `gh`, `git` or `cargo` is needed but not installed, or a tool is missing from its directory. |
-| `pawncritic ended with status <n>`, `pawntidy ended with status <n>` | A tool ended with an exit status other than 0, 1 or 2. |
-| `pawncritic wrote output that is not JSON: <error>`, `pawntidy wrote output that is not JSON: <error>` | A tool's `--format json` output could not be read. |
+| `pawncritic ended with status <n>`, `pawncritic --fix --diff ended with status <n>`, `pawntidy ended with status <n>` | A tool ended with an exit status other than 0, 1 or 2. |
+| `pawncritic wrote output that is not JSON: <error>`, `pawntidy wrote output that is not JSON: <error>` | A tool's `--format json` output could not be read, also the report of `--fix --diff` on standard error. |
 | `<cargo.toml> has no version = "..." in [workspace.package]` | The action's `Cargo.toml` names no workspace version. |
 | `<command> failed with status <n>` | `gh release download` failed (such as for a version without a release), the build with `version: source` failed, or `git diff` failed with `changed-only: true`. |
 

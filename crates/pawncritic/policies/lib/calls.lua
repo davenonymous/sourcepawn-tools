@@ -1,8 +1,9 @@
 -- Copyright 2026 davenonymous
 
--- Calls and string literals: the name and arguments of a call, the value of a
--- literal string, the "Name:N" specifications policies take as options, and
--- the literal a string buffer was filled with earlier in its function.
+-- Calls and string literals: the name and arguments of a call, the escapes
+-- and value of a literal string as spcomp reads them, the "Name:N"
+-- specifications policies take as options, and the literal a string buffer
+-- was filled with earlier in its function.
 
 local functions = pawn.library("functions")
 
@@ -60,18 +61,65 @@ end
 
 local simple_escapes = { n = "\n", r = "\r", t = "\t", a = "\a", b = "\b", f = "\f", v = "\v", e = "\27" }
 
--- The text of one escape sequence such as `\x72`, `\114`, `\n` or `\"`.
-local function unescape(sequence)
-    local body = sequence:sub(2):gsub(";$", "")
-    local hex = body:match("^[xX](%x+)$")
-    if hex then
-        return string.char(tonumber(hex, 16) % 256)
+-- The numeric escape at `position` of a literal's body, as spcomp reads it:
+-- `\x` and up to two hex digits, or a backslash and every decimal digit
+-- after it, each with an optional `;` that belongs to it. The escape's text
+-- and the character it stands for, or nil when there is none.
+local function numeric_escape(body, position)
+    local hex = body:match("^\\[xX](%x?%x?)", position)
+    local digits = hex or body:match("^\\(%d+)", position)
+    if not digits then
+        return nil
     end
-    local decimal = body:match("^(%d+)$")
-    if decimal then
-        return string.char(tonumber(decimal) % 256)
+    local code = hex and (tonumber(hex, 16) or 0) or tonumber(digits)
+    local length = 1 + #digits + (hex and 1 or 0)
+    if body:sub(position + length, position + length) == ";" then
+        length = length + 1
     end
-    return simple_escapes[body] or body
+    return body:sub(position, position + length - 1), string.char(code % 256)
+end
+
+-- The pieces of the body of a string literal, the text between its quotes,
+-- as spcomp reads them: each escape and each other character is a piece
+-- { text = as written, value = the character it stands for, numeric = true
+-- for a numeric escape }.
+local function literal_pieces(body)
+    local pieces, position = {}, 1
+    while position <= #body do
+        local text, value = numeric_escape(body, position)
+        local numeric = text ~= nil
+        if not text and body:sub(position, position) == "\\" and position < #body then
+            text = body:sub(position, position + 1)
+            local escaped = text:sub(2)
+            value = simple_escapes[escaped] or escaped
+        elseif not text then
+            text = body:sub(position, position)
+            value = text
+        end
+        pieces[#pieces + 1] = { text = text, value = value, numeric = numeric }
+        position = position + #text
+    end
+    return pieces
+end
+
+-- The value of the body of a string literal, with its escapes decoded.
+local function decode_literal(body)
+    local values = {}
+    for index, piece in ipairs(literal_pieces(body)) do
+        values[index] = piece.value
+    end
+    return table.concat(values)
+end
+
+local named_controls = { ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t", ['"'] = '\\"', ["\\"] = "\\\\" }
+
+-- The body of a string literal whose value is `value`: printable ASCII and
+-- bytes from 128 as themselves, `"` and the backslash escaped, line breaks
+-- and tabs as `\n`, `\r` and `\t`, and other control characters as `\xNN;`.
+local function encode_literal(value)
+    return (value:gsub("[%c\"\\]", function(character)
+        return named_controls[character] or ("\\x%02x;"):format(character:byte())
+    end))
 end
 
 -- The value of a string literal or of a `...` concatenation of string
@@ -90,17 +138,7 @@ local function string_value(node)
     if kind ~= "string_literal" then
         return nil
     end
-    local text = node:text()
-    local start_byte = node:byte_range()
-    local parts, position = {}, 2
-    for _, escape in ipairs(node:find("escape_sequence")) do
-        local escape_start, escape_end = escape:byte_range()
-        parts[#parts + 1] = text:sub(position, escape_start - start_byte)
-        parts[#parts + 1] = unescape(escape:text())
-        position = escape_end - start_byte + 1
-    end
-    parts[#parts + 1] = text:sub(position, -2)
-    return table.concat(parts)
+    return decode_literal(node:text():sub(2, -2))
 end
 
 -- Parses a list of "Name:N" or "Name:N,M" into a table mapping each name to
@@ -184,6 +222,9 @@ return {
     name = name,
     arguments = arguments,
     string_value = string_value,
+    literal_pieces = literal_pieces,
+    decode_literal = decode_literal,
+    encode_literal = encode_literal,
     parse_positions = cached(parse_positions),
     literal_sources = literal_sources,
 }

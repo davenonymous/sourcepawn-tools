@@ -2,9 +2,11 @@
 
 //! What the command lines of pawncritic and pawntidy share: the files a
 //! run works on ([`input`]), the configuration files that apply to them
-//! ([`config`]), colors, standard output, error messages and the number
-//! of threads.
+//! ([`config`]), handing out changed files ([`changes`]), colors,
+//! standard output and standard error, error messages and the number of
+//! threads.
 
+pub mod changes;
 pub mod config;
 pub mod input;
 
@@ -29,11 +31,21 @@ pub enum ColorWhen {
 impl ColorWhen {
     /// Whether this run colors what it writes to standard output.
     pub fn is_enabled(self) -> bool {
+        self.is_enabled_on(std::io::stdout().is_terminal())
+    }
+
+    /// Whether this run colors what it writes to standard error, as when
+    /// a report goes there because standard output carries code.
+    pub fn is_enabled_on_stderr(self) -> bool {
+        self.is_enabled_on(std::io::stderr().is_terminal())
+    }
+
+    fn is_enabled_on(self, stream_is_terminal: bool) -> bool {
         match self {
             ColorWhen::Always => true,
             ColorWhen::Never => false,
             ColorWhen::Auto => is_auto_color_enabled(
-                std::io::stdout().is_terminal(),
+                stream_is_terminal,
                 std::env::var_os("NO_COLOR").as_deref(),
                 std::env::var_os("TERM").as_deref(),
             ),
@@ -42,8 +54,8 @@ impl ColorWhen {
 }
 
 /// The decision of [`ColorWhen::Auto`] from the facts it depends on.
-fn is_auto_color_enabled(stdout_is_terminal: bool, no_color: Option<&OsStr>, term: Option<&OsStr>) -> bool {
-    stdout_is_terminal && no_color.is_none_or(OsStr::is_empty) && term.is_none_or(|term| term != "dumb")
+fn is_auto_color_enabled(stream_is_terminal: bool, no_color: Option<&OsStr>, term: Option<&OsStr>) -> bool {
+    stream_is_terminal && no_color.is_none_or(OsStr::is_empty) && term.is_none_or(|term| term != "dumb")
 }
 
 /// Writes `text` to standard output. With `color`, the color codes in it
@@ -51,16 +63,30 @@ fn is_auto_color_enabled(stdout_is_terminal: bool, no_color: Option<&OsStr>, ter
 /// text is written byte for byte. A reader that went away (a closed pipe,
 /// as with `| head`) is no error.
 pub fn write_stdout(text: &str, color: bool) -> Result<(), String> {
-    let stdout = std::io::stdout().lock();
+    write_stream(std::io::stdout().lock(), text, color).map_err(|error| format!("cannot write the output: {error}"))
+}
+
+/// Writes `text` to standard error, as [`write_stdout`] does to standard
+/// output.
+pub fn write_stderr(text: &str, color: bool) -> Result<(), String> {
+    write_stream(std::io::stderr().lock(), text, color).map_err(|error| format!("cannot write the report: {error}"))
+}
+
+/// Writes `text` to `stream`, with its color codes when `color` is set; a
+/// closed reader is no error.
+fn write_stream<S: anstream::stream::RawStream + anstream::stream::AsLockedWrite>(
+    stream: S,
+    text: &str,
+    color: bool,
+) -> std::io::Result<()> {
     let written = if color {
-        write_all(&mut anstream::AutoStream::new(stdout, anstream::ColorChoice::Always), text)
+        write_all(&mut anstream::AutoStream::new(stream, anstream::ColorChoice::Always), text)
     } else {
-        write_all(&mut { stdout }, text)
+        write_all(&mut { stream }, text)
     };
     match written {
-        Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        Err(error) => Err(format!("cannot write the output: {error}")),
+        other => other,
     }
 }
 

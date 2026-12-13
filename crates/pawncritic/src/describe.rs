@@ -76,6 +76,9 @@ fn explanation(info: &PolicyInfo, effective: Option<&EffectivePolicy>) -> String
     text.push_str(&format!("Themes:   {}\n", themes.join(", ")));
     let kinds: Vec<&str> = info.applies_to.iter().map(|kind| kind.name()).collect();
     text.push_str(&format!("Files:    {}\n", kinds.join(", ")));
+    if let Some(fixes) = info.fixes {
+        text.push_str(&format!("Fixes:    {}\n", fixes.name()));
+    }
     let origin = match &info.origin {
         PolicyOrigin::File(path) => path.display().to_string(),
         other => other.to_string(),
@@ -133,6 +136,11 @@ pub fn config_template(catalog: &Catalog) -> String {
             info.name,
             info.severity
         ));
+        if info.fixes.is_some_and(|fixes| fixes.allows(true)) {
+            text.push_str(
+                "# unsafe_fixes = false          # let --fix apply the fixes that change what the code does\n",
+            );
+        }
         for option in &info.options {
             text.push_str(&format!("# {} = {}", option.name, option.default.to_toml()));
             if !option.description.is_empty() {

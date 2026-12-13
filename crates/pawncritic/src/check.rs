@@ -1,7 +1,7 @@
 // Copyright 2026 davenonymous
 
 //! What checking a file with one policy gives, whatever the policy is
-//! written in: its reports, and why it stopped early if it did. Also the
+//! written in: its reports with their fixes, and why it stopped early if it did. Also the
 //! two implementations of a policy and their instances in a worker
 //! thread, which turn a crash or an exhausted limit into a policy that is
 //! skipped from then on.
@@ -16,6 +16,7 @@ use pawn_core::cli::panic_message;
 use pawn_core::terminal::printable;
 
 use crate::analyzed::AnalyzedFile;
+use crate::fix::Fix;
 use crate::lua::sandbox::Limits;
 use crate::lua::{LuaPolicy, PolicySource};
 use crate::native::NativePolicy;
@@ -29,6 +30,8 @@ pub struct Report {
     /// The message; the policy's summary when absent.
     pub message: Option<String>,
     pub hint: Option<String>,
+    /// The edits that remove the violation, if the policy knows them.
+    pub fix: Option<Fix>,
 }
 
 /// Why a policy did not finish, which decides whether it runs again.

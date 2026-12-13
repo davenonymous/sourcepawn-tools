@@ -15,13 +15,13 @@ name = "pawntidy"
 path = "src/main.rs"
 
 [dependencies]
-anstyle.workspace = true
 clap.workspace = true
 pawn-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-similar.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 unicode-width.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

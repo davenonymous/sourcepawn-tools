@@ -15,6 +15,8 @@ use mlua::{Function, Lua, Table, Value};
 
 use crate::analyzed::AnalyzedFile;
 use crate::check::{CheckOutcome, Failure, Report};
+use crate::config::POLICY_SECTION_KEYS;
+use crate::fix::FixKinds;
 use crate::policy::{
     FileKindName, OptionSpec, OptionType, OptionValue, PolicyInfo, PolicyOrigin, is_valid_policy_name, with_article,
 };
@@ -50,6 +52,7 @@ const SPEC_KEYS: &[&str] = &[
     "description",
     "applies_to",
     "options",
+    "fixes",
     "query",
     "on_match",
     "on",
@@ -171,8 +174,17 @@ fn parse_named_spec(spec: &Table, name: String, origin: PolicyOrigin) -> SpecRes
     let themes = parse_themes(spec)?;
     let applies_to = parse_applies_to(spec)?;
     let options = parse_options(spec)?;
+    let fixes = parse_fixes(spec)?;
     check_entry_points(spec)?;
-    Ok(PolicyInfo { name, severity, themes, summary, description: dedent(&description), applies_to, options, origin })
+    let description = dedent(&description);
+    Ok(PolicyInfo { name, severity, themes, summary, description, applies_to, options, fixes, origin })
+}
+
+fn parse_fixes(spec: &Table) -> SpecResult<Option<FixKinds>> {
+    let Some(name) = optional_string(spec, "fixes")? else { return Ok(None) };
+    let kinds = FixKinds::parse(&name)
+        .ok_or_else(|| format!("`fixes` must be one of {}, not `{name}`", FixKinds::NAMES.join(", ")))?;
+    Ok(Some(kinds))
 }
 
 /// The text of a key or list item: a string, or a number converted to a
@@ -278,10 +290,6 @@ fn parse_options(spec: &Table) -> SpecResult<Vec<OptionSpec>> {
     parsed.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(parsed)
 }
-
-/// The keys of a policy section that configure the policy itself, which
-/// no option may be named like.
-const POLICY_SECTION_KEYS: &[&str] = &["enabled", "severity", "add_themes"];
 
 /// Checks that `name` can name an option in a policy section: a word of
 /// ASCII lower-case letters, digits and `_` that is none of the section's
@@ -419,6 +427,7 @@ pub struct LuaPolicy {
     deadline: Deadline,
     limits: Limits,
     options: Table,
+    fixes: Option<FixKinds>,
     query: Option<Rc<tree_sitter::Query>>,
     on_match: Option<Function>,
     handlers: Vec<(String, Function)>,
@@ -476,7 +485,8 @@ impl LuaPolicy {
         let check = entry_point("check")?;
         let handlers = node_handlers(&spec).map_err(read)?;
         let deadline = deadline.clone();
-        Ok(LuaPolicy { name: info.name, lua, deadline, limits, options, query, on_match, handlers, check })
+        let fixes = info.fixes;
+        Ok(LuaPolicy { name: info.name, lua, deadline, limits, options, fixes, query, on_match, handlers, check })
     }
 
     /// Runs the policy on `file`.
@@ -501,6 +511,7 @@ impl LuaPolicy {
             file: file.clone(),
             policy: self.name.clone(),
             options: self.options.clone(),
+            fixes: self.fixes,
             sink: sink.clone(),
         })?;
         if let Some(query) = &self.query {
@@ -516,7 +527,7 @@ impl LuaPolicy {
                                 return Err(api::too_many_reports());
                             }
                             let span = file.parsed.syntax.node(*id).span;
-                            sink.borrow_mut().push(Report { span, message: None, hint: None });
+                            sink.borrow_mut().push(Report { span, message: None, hint: None, fix: None });
                         }
                     }
                 }
@@ -554,6 +565,7 @@ fn options_table(lua: &Lua, options: &BTreeMap<String, OptionValue>) -> mlua::Re
 mod tests {
     use super::*;
     use crate::check::FailureKind;
+    use pawn_core::Span;
     use std::time::Duration;
 
     fn source(code: &str) -> PolicySource {
@@ -612,6 +624,100 @@ mod tests {
         assert_eq!(clamped.reports[0].span, pawn_core::Span::new(6, 6));
         let line_zero = report("{ line = 0 }");
         assert!(failure_text(&line_zero).contains("count from 1"), "{line_zero:?}");
+    }
+
+    #[test]
+    fn fixes_are_checked_against_the_declaration() {
+        let file = Rc::new(AnalyzedFile::new(pawn_core::ParsedFile::parse(pawn_core::SourceFile::from_text(
+            std::path::Path::new("t.sp"),
+            "int a;\n".to_string(),
+        ))));
+        let report = |fixes: &str, fix: &str| {
+            let code = format!(
+                r#"return {{ name = "Test::Fix", severity = 3, summary = "x", {fixes}
+                    check = function(file, ctx) ctx:report({{ line = 1, end_column = 4 }}, nil, {{ fix = {fix} }}) end }}"#
+            );
+            LuaPolicy::load(&source(&code), &BTreeMap::new(), limits()).unwrap().check(&file)
+        };
+        let replaced = report(r#"fixes = "safe","#, r#""float""#);
+        let fix = replaced.reports[0].fix.as_ref().unwrap();
+        assert_eq!(
+            (fix.edits()[0].span, fix.edits()[0].text.as_str(), fix.is_unsafe()),
+            (Span::new(0, 3), "float", false)
+        );
+        let unsafe_by_default = report(r#"fixes = "unsafe","#, r#""float""#);
+        assert!(unsafe_by_default.reports[0].fix.as_ref().unwrap().is_unsafe());
+        let both = report(r#"fixes = "both","#, r#"{ edits = { { { line = 1 }, "// x\n" } }, unsafe = true }"#);
+        assert!(both.reports[0].fix.as_ref().unwrap().is_unsafe());
+
+        let undeclared = report("", r#""float""#);
+        assert!(failure_text(&undeclared).contains("declares no `fixes`"), "{undeclared:?}");
+        let wrong_kind = report(r#"fixes = "safe","#, r#"{ edits = { { { line = 1 }, "x" } }, unsafe = true }"#);
+        assert!(failure_text(&wrong_kind).contains("an unsafe fix, but the policy declares `fixes = \"safe\"`"));
+        let overlapping = report(
+            r#"fixes = "safe","#,
+            r#"{ edits = { { { line = 1, end_column = 3 }, "a" }, { { line = 1, column = 2 }, "b" } } }"#,
+        );
+        assert!(failure_text(&overlapping).contains("overlap"), "{overlapping:?}");
+        let not_a_list = report(r#"fixes = "safe","#, r#"{ edits = "x" }"#);
+        assert!(failure_text(&not_a_list).contains("`fix.edits` to be a list"), "{not_a_list:?}");
+        let empty = report(r#"fixes = "safe","#, r#"{ edits = {} }"#);
+        assert!(failure_text(&empty).contains("at least one edit"), "{empty:?}");
+        let number = report(r#"fixes = "safe","#, "1");
+        assert!(failure_text(&number).contains("a string or a table"), "{number:?}");
+        let unknown_kind = read_policy_info(
+            &source(r#"return { name = "A::B", severity = 3, summary = "x", fixes = "some", check = function() end }"#),
+            limits(),
+        );
+        assert!(unknown_kind.unwrap_err().message.contains("`fixes` must be one of safe, unsafe, both"));
+    }
+
+    #[test]
+    fn fix_tables_are_checked_fully() {
+        let file = Rc::new(AnalyzedFile::new(pawn_core::ParsedFile::parse(pawn_core::SourceFile::from_text(
+            std::path::Path::new("t.sp"),
+            "int a;\n".to_string(),
+        ))));
+        let report = |extra: &str| {
+            let code = format!(
+                r#"return {{ name = "Test::Fix", severity = 3, summary = "x", fixes = "both",
+                    check = function(file, ctx) ctx:report({{ line = 1, end_column = 4 }}, nil, {extra}) end }}"#
+            );
+            let outcome = LuaPolicy::load(&source(&code), &BTreeMap::new(), limits()).unwrap().check(&file);
+            failure_text(&outcome).to_string()
+        };
+        let edit = r#"{ { line = 1 }, "x" }"#;
+        assert_eq!(report(&format!(r#"{{ hint = "h", fix = {{ edits = {{ {edit} }}, unsafe = false }} }}"#)), "");
+        assert_eq!(report(r#"{ hnit = "h" }"#), "", "other keys of `extra` are ignored, as they always were");
+        assert!(report(&format!("{{ fix = {{ edit = {{ {edit} }} }} }}")).contains("unknown key `edit` in `fix`"));
+        assert!(
+            report(r#"{ fix = { edits = { [1] = { { line = 1 }, "x" }, [3] = { { line = 1, column = 3 }, "y" } } } }"#)
+                .contains("`fix.edits` to be a list, got")
+        );
+        assert!(
+            report(&format!("{{ fix = {{ edits = {{ {edit}, name = 1 }} }} }}"))
+                .contains("`fix.edits` to be a list, got the key `name`")
+        );
+        assert!(
+            report(&format!(r#"{{ fix = {{ edits = {{ {edit} }}, unsafe = "no" }} }}"#))
+                .contains("`fix.unsafe` to be a boolean, got a string")
+        );
+        assert!(
+            report(r#"{ fix = { edits = { { { line = 1 }, "x", "y" } } } }"#)
+                .contains("edit 1 of the fix to be a `{ target, text }` table, got the key `3`")
+        );
+        assert!(
+            report(&format!(r#"{{ fix = {{ edits = {{ {edit}, {{ {{ line = 9 }}, "y" }} }} }} }}"#))
+                .contains("the file has 1 lines (edit 2 of the fix)")
+        );
+        assert!(
+            report(&format!("{{ fix = {{ edits = {{ {edit}, {{ {{ line = 1 }}, 5 }} }} }} }}"))
+                .contains("the text of edit 2 of the fix to be a string, got an integer")
+        );
+        assert!(
+            report(&format!(r#"{{ fix = {{ edits = {{ {edit}, "x" }} }} }}"#))
+                .contains("edit 2 of the fix to be a `{ target, text }` table, got a string")
+        );
     }
 
     fn failure_text(outcome: &CheckOutcome) -> &str {
