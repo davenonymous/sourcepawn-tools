@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "pawn-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anstream",
  "anstyle",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "pawncritic"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anstyle",
  "clap",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "pawntidy"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "clap",
  "pawn-core",
